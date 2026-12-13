@@ -1,0 +1,31 @@
+{
+  "ssd-write-amplification-guard": {
+    "enabled": true,
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "python scripts/ssd_guard_hook.py --event SessionStart || python3 scripts/ssd_guard_hook.py --event SessionStart || py -3 scripts/ssd_guard_hook.py --event SessionStart",
+        "timeout": 5
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python scripts/ssd_guard_hook.py --event PreInvocation || python3 scripts/ssd_guard_hook.py --event PreInvocation || py -3 scripts/ssd_guard_hook.py --event PreInvocation",
+        "timeout": 5
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python scripts/ssd_guard_hook.py --event PreToolUse || python3 scripts/ssd_guard_hook.py --event PreToolUse || py -3 scripts/ssd_guard_hook.py --event PreToolUse",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

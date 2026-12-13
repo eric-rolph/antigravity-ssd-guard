@@ -1,0 +1,32 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "antigravity-ssd-guard",
+  "displayName": "Antigravity SSD Guard",
+  "version": "1.0.0",
+  "description": "Stop Google Antigravity LogProgress O(T^2) SSD write amplification with always-on rules, PreToolUse run_command guards, active log watchdog, auditor, and patch verifier.",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "Eric Rolph",
+    "url": "https://github.com/eric-rolph"
+  },
+  "homepage": "https://github.com/eric-rolph/antigravity-ssd-guard",
+  "repository": "https://github.com/eric-rolph/antigravity-ssd-guard",
+  "license": "MIT",
+  "keywords": [
+    "antigravity",
+    "google-antigravity",
+    "ssd",
+    "nvme",
+    "write-amplification",
+    "logprogress",
+    "disk-writes",
+    "task-log",
+    "tbw",
+    "workaround"
+  ],
+  "suggestedPrompts": [
+    "Audit my Antigravity task logs and measure live SSD write amplification",
+    "Run a patch verification check to see if Antigravity fixed the LogProgress SSD bug",
+    "Dry-run cleanup of stale oversized Antigravity task logs older than 24 hours"
+  ]
+}

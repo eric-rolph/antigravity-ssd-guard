@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="Antigravity SSD Guard">
+  <defs>
+    <linearGradient id="shieldGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0F766E"/>
+      <stop offset="100%" stop-color="#0EA5E9"/>
+    </linearGradient>
+    <linearGradient id="ssdGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#F8FAFC"/>
+      <stop offset="100%" stop-color="#CBD5E1"/>
+    </linearGradient>
+  </defs>
+  <!-- Shield body with ~10% margin baked in -->
+  <path d="M64 14 L106 28 V61 C106 87.5 88.2 106.4 64 114 C39.8 106.4 22 87.5 22 61 V28 Z"
+        fill="url(#shieldGrad)" stroke="#0F172A" stroke-width="3.5" stroke-linejoin="round"/>
+  <!-- Inner subtle rim for contrast on dark and light themes -->
+  <path d="M64 20.5 L100 32.5 V61 C100 84 84.7 100.4 64 107.2 C43.3 100.4 28 84 28 61 V32.5 Z"
+        fill="none" stroke="#E0F2FE" stroke-opacity="0.45" stroke-width="2" stroke-linejoin="round"/>
+  <!-- NVMe / SSD module silhouette -->
+  <rect x="40" y="42" width="48" height="34" rx="5" fill="url(#ssdGrad)" stroke="#0F172A" stroke-width="2.8"/>
+  <!-- NAND chip blocks -->
+  <rect x="46" y="49" width="14" height="14" rx="2" fill="#0F172A"/>
+  <rect x="64" y="49" width="18" height="14" rx="2" fill="#0F172A"/>
+  <!-- Status LED & gold edge pins -->
+  <circle cx="49" cy="69" r="2.5" fill="#10B981"/>
+  <rect x="57" y="67.5" width="24" height="3" rx="1.5" fill="#334155"/>
+  <!-- Checkmark badge -->
+  <circle cx="88" cy="83" r="14" fill="#10B981" stroke="#0F172A" stroke-width="2.8"/>
+  <path d="M81.5 83.2 L86 87.8 L95 78.2" fill="none" stroke="#FFFFFF" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
