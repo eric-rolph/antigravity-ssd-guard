@@ -11,7 +11,9 @@ description: >-
 
 # Antigravity SSD Guard
 
-Mitigates Antigravity's `LogProgress` full-buffer task-log rewrite bug (where background tasks rewrite their entire `task-*.log` once per second on any new output, causing $O(T^2)$ SSD wear) until Google ships an `O_APPEND` patch.
+> **Upstream Status (Fixed Dec 14–15, 2026):** Google patched the `LogProgress` full-file rewrite bug in **Antigravity Desktop App v2.40.1** and **v2.41.1+ / v2.42.0+** (skip interim v2.41.0) and **Antigravity CLI (`agy`) v1.5.31+**. Always restart running sessions after an auto-update so no stale `language_server` stays in memory.
+
+Mitigates Antigravity's `LogProgress` full-buffer task-log rewrite bug on unpatched builds, verifies whether a running Antigravity instance is patched (`PATCHED` vs `UNPATCHED`), and safely audits/cleans historical oversized `task-*.log` files.
 
 Scripts live in `./scripts/` (`~/.gemini/config/plugins/antigravity-ssd-guard/skills/ssd-guard/scripts/`).
 
@@ -52,16 +54,17 @@ python3 ~/.gemini/config/plugins/antigravity-ssd-guard/skills/ssd-guard/scripts/
 3. **Never** delete `conversations/*.db`, `state.vscdb`, or `transcript.jsonl`.
 
 ### 4. Verify If an Antigravity Update Patched the Bug
-1. First run passive observation via [ssd_patch_check.py](./scripts/ssd_patch_check.py):
+1. Ensure Antigravity App is **v2.40.1** or **v2.41.1+** (skip `v2.41.0`) or `agy` CLI is **v1.5.31+**, and **fully restart** any running session after updating.
+2. Run passive observation via [ssd_patch_check.py](./scripts/ssd_patch_check.py):
    ```bash
    python3 ~/.gemini/config/plugins/antigravity-ssd-guard/skills/ssd-guard/scripts/ssd_patch_check.py --passive --duration 5
    ```
-2. For a clean controlled test (~12 MB max SSD cost if unpatched):
+3. For a clean controlled test (~12 MB max SSD cost if unpatched):
    - Launch `--trickle` in background (`WaitMsBeforeAsync: 500`, add `# ssd-guard-ok`):
      `python3 ~/.gemini/config/plugins/antigravity-ssd-guard/skills/ssd-guard/scripts/ssd_patch_check.py --trickle --duration 12 # ssd-guard-ok`
-   - Immediately run `--measure` synchronously (`WaitMsBeforeAsync: 10000`):
+   - Immediately run `--measure` synchronously (`WaitMsBeforeAsync: 10000`, optionally passing `--probe-log <path>` to isolate a specific task log):
      `python3 ~/.gemini/config/plugins/antigravity-ssd-guard/skills/ssd-guard/scripts/ssd_patch_check.py --measure --duration 5`
-3. If the verdict is **`PATCHED`**, give the user `[Antigravity SSD Guard](customization://antigravity-ssd-guard)` (or `agy plugin uninstall antigravity-ssd-guard`) so they can disable or uninstall the entire workaround in one click.
+4. If the verdict is **`PATCHED`**, give the user `[Antigravity SSD Guard](customization://antigravity-ssd-guard)` (or `agy plugin uninstall antigravity-ssd-guard`) so they can disable or uninstall the entire workaround in one click.
 
 ## Reference
 

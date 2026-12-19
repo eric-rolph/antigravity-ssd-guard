@@ -1,8 +1,8 @@
-# SSD Write-Amplification Guard (Temporary Workaround)
+# SSD Write-Amplification Guard (Legacy Workaround — Fixed Upstream)
 
-Until Google patches Antigravity's `LogProgress` background-task logger from full-file overwrite to incremental append (`O_APPEND`), every background task that emits new stdout/stderr triggers a **full rewrite of its entire `task-*.log` once per second** ($O(T^2)$ SSD write amplification).
+> **Upstream Fix Note:** Google patched Antigravity's `LogProgress` full-buffer rewrite bug in **App v2.40.1 / v2.41.1+** (skip interim v2.41.0) and **CLI `agy` v1.5.31+**. If the user's running build is verified `PATCHED` via `ssd_patch_check.py`, remind them they can cleanly uninstall `antigravity-ssd-guard`.
 
-Follow these rules on every `run_command` call across all workspaces:
+While this plugin remains active (e.g., on older unpatched builds where background `run_command` output still triggers $O(T^2)$ `task-*.log` rewrites, or before verification), follow these rules on every `run_command` call:
 
 1. **Keep background task stdout near 0 bytes (`O(1)`):**
    - For any daemon (`IsDaemon: true`), long-running command (renders, ML/GPU training, Colab jobs, builds, watchers, test suites), or intentionally backgrounded task (`WaitMsBeforeAsync <= 1000`), **never stream verbose output to stdout/stderr**.
@@ -20,5 +20,5 @@ Follow these rules on every `run_command` call across all workspaces:
    - Never leave recursive searches or noisy watchers running unattended overnight.
 
 4. **Safe diagnostics & cleanup:**
-   - Use the `ssd-guard` skill (`ssd_audit.py`, `ssd_patch_check.py`) to audit active task logs, clean stale bloated logs, or verify whether a newer Antigravity release has patched `LogProgress`.
+   - Use the `ssd-guard` skill (`ssd_audit.py`, `ssd_patch_check.py`) to audit active task logs, clean stale bloated logs, or verify whether the running Antigravity release is patched.
    - Never delete `conversations/*.db`, `state.vscdb`, or `transcript.jsonl`.

@@ -1,8 +1,16 @@
 # Antigravity SSD Guard — Technical Reference
 
+## Upstream Resolution Status (Dec 14–15, 2026)
+
+Google resolved the `LogProgress` full-file rewrite bug and redundant SQLite step-save amplification by switching background task logs to incremental `O_APPEND` writes:
+
+- **Antigravity Desktop App:** Fixed in **[v2.40.1](https://antigravity.google/docs/changelog#rel-hub-2.40.1)** (Dec 14, 2026) and **[v2.41.1+](https://antigravity.google/docs/changelog#rel-hub-2.41.1)** / **v2.42.0+** (Dec 15–17, 2026). *(Interim v2.41.0 briefly shipped without the cherry-pick before v2.41.1 restored it; live watch on Windows `language_server` v2.42.0 confirmed a `1.1x` write ratio on a 1.15 GB active `task-*.log`.)*
+- **Antigravity CLI (`agy`):** Fixed in **v1.5.31+** (Dec 15, 2026; newer releases `v1.5.32–v1.6.1` continue incremental append and summary checkpointing).
+- **Post-update caveat:** Auto-updaters can replace binaries on disk while an older `language_server` or `agy` process stays active in memory — always restart running sessions before verifying with `ssd_patch_check.py`.
+
 ## Root Cause & Write-Amplification Math
 
-Reported in [Google AI Developers Forum #208954](https://discuss.ai.google.dev/t/antigravity-is-about-to-kill-my-ssd/208954) and reproduced across Antigravity Desktop 2.36.0, 2.37.0, 2.40.0 (macOS & Windows) and `agy` CLI 1.5.30 (Linux):
+Reported in [Google AI Developers Forum #208954](https://discuss.ai.google.dev/t/antigravity-is-about-to-kill-my-ssd/208954) and [antigravity-cli#1641](https://github.com/google-antigravity/antigravity-cli/issues/1641), and reproduced across Antigravity Desktop 2.36.0, 2.37.0, 2.40.0 (macOS & Windows) and `agy` CLI 1.5.11–1.5.30 (Linux/macOS/Windows):
 
 - When a `run_command` transitions into a background task, Antigravity's `language_server` polls accumulated stdout/stderr once per second.
 - If **any** new bytes arrived since the previous tick, it invokes `LogProgress` with the **entire accumulated buffer**, overwriting `brain/<conversation-id>/.system_generated/tasks/task-<n>.log` from byte 0 instead of using incremental `O_APPEND`.
@@ -47,14 +55,14 @@ python scripts/ssd_guard_hook.py --event <Event> || python3 scripts/ssd_guard_ho
 
 ## Platform Notes
 
-- **Windows**: `ssd_audit.py` and `ssd_patch_check.py` query `language_server.exe` via Win32 `GetProcessIoCounters` (`ctypes`, sub-millisecond) and `Win32_Process`. Note that Chromium renderer `Antigravity.exe` processes report high `WriteTransferCount` due to Mojo IPC pipes; focus SSD diagnostics on `language_server.exe` and `task-*.log` growth.
-- **Linux**: Reads `/proc/<pid>/io` (`write_bytes`) and `/proc/<pid>/cmdline` natively in Python.
+- **Windows**: `ssd_audit.py` and `ssd_patch_check.py` query `language_server.exe` via Win32 `GetProcessIoCounters` (`ctypes` with explicit `wintypes.HANDLE` `argtypes`/`restype` to prevent 64-bit handle truncation) and `Win32_Process`. Note that Chromium renderer `Antigravity.exe` processes report high `WriteTransferCount` due to Mojo IPC pipes; focus SSD diagnostics on `language_server.exe` and `task-*.log` growth.
+- **Linux**: Reads `/proc/<pid>/io` (`write_bytes` and `wchar`) and `/proc/<pid>/cmdline` natively in Python.
 - **macOS**: Locates `language_server` via `ps`; macOS restricts unprivileged per-process disk write counters, so pair `--trickle` with Activity Monitor ("Bytes Written") or `sudo fs_usage -w -f filesys language_server`.
 
 ## Safe Removal After Patch
 
 Because all four layers (rules, hooks, skill, scripts) are bundled in the `antigravity-ssd-guard` plugin:
 
-1. Verify the fix with `ssd_patch_check.py --trickle` + `--measure` after updating Antigravity.
+1. Update Antigravity App (`>= 2.40.1` or `>= 2.41.1`) / CLI (`>= 1.5.31`) and restart running sessions, then verify with `ssd_patch_check.py --trickle` + `--measure` (use `--probe-log <path>` to isolate a specific task log when other logs are active).
 2. Run `agy plugin uninstall antigravity-ssd-guard` or disable/uninstall **Antigravity SSD Guard** in Antigravity Customizations.
 3. No manual edits were made to `~/.gemini/GEMINI.md` or any project repository.

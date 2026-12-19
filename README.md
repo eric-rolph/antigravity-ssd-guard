@@ -1,3 +1,12 @@
+> [!NOTE]
+> **Resolved Upstream by Google (Dec 14–15, 2026) — Bug Patched**
+>
+> Google fixed Antigravity's `LogProgress` full-file rewrite bug (and redundant SQLite step writes) by switching background task logs to incremental append:
+> - **Antigravity Desktop App:** Fixed in **[v2.40.1](https://antigravity.google/docs/changelog#rel-hub-2.40.1)** (Dec 14, 2026) and **[v2.41.1+](https://antigravity.google/docs/changelog#rel-hub-2.41.1)** / **v2.42.0+** (Dec 15–17, 2026). *(Avoid interim v2.41.0, which briefly missed the cherry-pick before v2.41.1 restored it.)*
+> - **Antigravity CLI (`agy`):** Fixed in **v1.5.31+** (Dec 15, 2026, via `agy update`; latest releases include **v1.5.32–v1.6.1**).
+>
+> **Recommended next steps:** Update Antigravity / `agy`, **fully restart** any running session (auto-updaters can swap binaries on disk while an older `language_server` process stays active in memory), verify your live install with `ssd_patch_check.py`, optionally clean up old bloated `task-*.log` files with `ssd_audit.py --clean-stale`, and then remove this workaround in one click (`agy plugin uninstall antigravity-ssd-guard`). This repository remains maintained for users on unpatched builds, live update verification, and historical log cleanup.
+
 <p align="center">
   <img src="assets/social-preview.png" alt="Antigravity SSD Guard — Stop Google Antigravity LogProgress O(T^2) SSD Write Amplification" width="100%">
 </p>
@@ -5,22 +14,25 @@
 # Antigravity SSD Guard — Stop Google Antigravity `LogProgress` SSD Write Amplification
 
 [![CI](https://github.com/eric-rolph/antigravity-ssd-guard/actions/workflows/ci.yml/badge.svg)](https://github.com/eric-rolph/antigravity-ssd-guard/actions/workflows/ci.yml)
+[![Upstream Bug: Fixed](https://img.shields.io/badge/Upstream%20Bug-Fixed%20(App%202.40.1%2B%20%7C%20CLI%201.5.31%2B)-10B981.svg)](https://antigravity.google/docs/changelog)
 [![License: MIT](https://img.shields.io/badge/License-MIT-0EA5E9.svg)](LICENSE)
-[![Platforms](https://img.shields.io/badge/Platform-macOS%20%7C%20Windows%20%7C%20Linux-0F766E.svg)](#installation)
+[![Platforms](https://img.shields.io/badge/Platform-macOS%20%7C%20Windows%20%7C%20Linux-0F766E.svg)](#quick-install-30-seconds)
 [![Python](https://img.shields.io/badge/Python-3.10%2B%20(Zero%20Deps)-3776AB.svg)](#standalone-cli-tools-no-plugin-required)
 [![Antigravity Plugin](https://img.shields.io/badge/Antigravity-Plugin%20%2B%20Skill%20%2B%20Hooks-10B981.svg)](#four-layers-of-protection)
 
-**A temporary, drop-in Google Antigravity plugin, skill, lifecycle hook suite, live disk-write auditor, and patch verifier that stops Antigravity's `LogProgress` background task logger from burning through your NVMe / SSD lifespan (TBW) until Google patches it to `O_APPEND`.**
+**A drop-in Google Antigravity plugin, skill, lifecycle hook suite, live disk-write auditor, and patch verifier built as a temporary shield against Antigravity's `LogProgress` $O(T^2)$ SSD write amplification — now resolved upstream in App v2.40.1 / v2.41.1+ and CLI v1.5.31+.**
 
-> **What's happening?** As documented in [Google AI Developers Forum #208954 ("Antigravity is about to kill my SSD")](https://discuss.ai.google.dev/t/antigravity-is-about-to-kill-my-ssd/208954), whenever a background `run_command` emits new stdout/stderr, Antigravity's `language_server` polls the buffer once per second and calls `LogProgress` to **overwrite the entire `.system_generated/tasks/task-*.log` file from byte 0** instead of appending.
+> **Background:** As documented in [Google AI Developers Forum #208954 ("Antigravity is about to kill my SSD")](https://discuss.ai.google.dev/t/antigravity-is-about-to-kill-my-ssd/208954) and [antigravity-cli#1641](https://github.com/google-antigravity/antigravity-cli/issues/1641), earlier builds (`macOS v2.36.0–v2.37.0`, `agy CLI <= v1.5.30`, `Windows Desktop <= v2.40.0`) polled active `run_command` buffers once per second and called `LogProgress` to **overwrite the entire `.system_generated/tasks/task-*.log` file from byte 0** instead of appending — causing **10,000x–70,000x+ write amplification** (up to **~210 TB** over 46 hours on a 245 MB single-line JSON match).
 >
-> Confirmed unpatched across **macOS (v2.36.0, v2.37.0)**, **Linux (`agy` CLI v1.5.30)**, and **Windows (v2.40.0)** — where even a 76-byte trickle on a 1.4 MB log triggers **10,000x–36,000x write amplification**, and a 245 MB single-line JSON match left running for 46 hours wrote **~210 TB** (~20% of a new SSD's rated lifespan).
+> **Current status:** Fixed in Antigravity Desktop **v2.40.1** / **v2.41.1+** (empirically verified on Windows **v2.42.0** at **1.1x** writes) and CLI **`agy` v1.5.31+**. Keep or run these standalone tools if you are still on an older release, want to verify your running binary is patched, or need to clean up oversized historical `task-*.log` files left behind before updating.
 
 ---
 
-## Quick Install (30 Seconds)
+## Quick Install (Unpatched Builds Only — 30 Seconds)
 
-All four layers (rules, hooks, skill, scripts) live in **one self-contained plugin**, so when Google releases a fix you can **disable or uninstall the entire workaround in one click** without touching `~/.gemini/GEMINI.md` or any repo.
+If you are already on **Antigravity App v2.40.1 / v2.41.1+ (`v2.42.0+`)** or **CLI `agy` v1.5.31+**, you do **not** need the full guardrail plugin unless you want strict log-size capping — use [the standalone scripts below](#standalone-cli-tools-no-plugin-required) to verify your build and clean old logs.
+
+For unpatched builds (or shared/enterprise environments awaiting rollout), all four layers (rules, hooks, skill, scripts) live in **one self-contained plugin**, so once updated you can **disable or uninstall the entire workaround in one click** without touching `~/.gemini/GEMINI.md` or any repo.
 
 ### Option 1: Antigravity CLI (`agy`) — Recommended
 
@@ -60,7 +72,7 @@ python3 ~/.gemini/config/plugins/antigravity-ssd-guard/skills/ssd-guard/scripts/
 python "$env:USERPROFILE\.gemini\config\plugins\antigravity-ssd-guard\skills\ssd-guard\scripts\ssd_audit.py" --watch 4
 ```
 
-Example real output from an unpatched Antigravity **v2.40.0** session on Windows:
+Example real output from an **unpatched** Antigravity **v2.40.0** session on Windows:
 
 ```text
 === Antigravity SSD Guard Audit ===
@@ -74,6 +86,19 @@ PID=30560  version=2.40.0  WriteTransfer=62.29 GB  ReadTransfer=1622.66 GB
 language_server write delta: 1.909 MB | total task-log growth: 76 B | amplification ratio: 26342.8x
   GROWING: 1.41 MB (+76 B, ~4.95 GB/hr)  ...\brain\<id>\.system_generated\tasks\task-1733.log
 ```
+
+And the same audit on a **patched** Antigravity **v2.42.0** session on Windows even while a 1.15 GB task log is actively growing:
+
+```text
+--- Running language_server Processes ---
+PID=56620  version=2.42.0  WriteTransfer=24.01 GB  ReadTransfer=409.42 GB
+
+--- Live Write-Amplification Watch (4.13s) ---
+language_server write delta: 2.305 MB | total task-log growth: 2252605 B | amplification ratio: 1.1x
+  GROWING: 1159.48 MB (+2252605 B, ~4076.29 GB/hr)  ...\brain\<id>\.system_generated\tasks\task-134.log
+```
+
+*(Note that even after the `O_APPEND` fix drops write amplification from tens-of-thousands-x down to ~1.1x, noisy tasks can still accumulate large single log files linearly — `ssd_audit.py --clean-stale` and `ssd_safe_run.py` remain helpful if you want to reclaim disk space or cap run logs.)*
 
 ---
 
@@ -145,13 +170,16 @@ python3 skills/ssd-guard/scripts/ssd_safe_run.py --log scratch/train.log -- pyth
 python3 skills/ssd-guard/scripts/ssd_safe_run.py --cap-bytes 65536 --max-line-chars 300 -- git grep "pattern"
 ```
 
-### 3. `ssd_patch_check.py` — Verify When Google Ships the Fix
+### 3. `ssd_patch_check.py` — Verify Your Antigravity Version Is Patched
 
-After updating Antigravity, test whether `LogProgress` has switched to incremental `O_APPEND`:
+After updating Antigravity (and restarting any already-running sessions), verify that `LogProgress` uses incremental `O_APPEND`:
 
 ```bash
 # Passive check (watches any active background task; 0 bytes written by probe)
 python3 skills/ssd-guard/scripts/ssd_patch_check.py --passive --duration 5
+
+# Optional: isolate a specific background trickle log path when measuring
+python3 skills/ssd-guard/scripts/ssd_patch_check.py --measure --duration 5 --probe-log <path-to-task.log>
 ```
 
 Or ask Antigravity in chat:
@@ -161,25 +189,29 @@ It runs a controlled micro-probe (~1 MB burst + 2 B/s trickle for 12s — max **
 
 ---
 
-## One-Click Removal Once Google Patches the Bug
+## One-Click Removal Once Verified Patched
 
-When `ssd_patch_check.py` reports **`PATCHED`**, remove everything cleanly in one step:
+Once you have updated to **Antigravity App v2.40.1 / v2.41.1+** or **CLI `agy` v1.5.31+** (and `ssd_patch_check.py` reports **`PATCHED`**), remove everything cleanly in one step:
 
 - **Antigravity App / IDE:** Open **Customizations → Installed → Antigravity SSD Guard** and click **Disable** or **Uninstall**.
 - **Antigravity CLI:**
   ```bash
   agy plugin uninstall antigravity-ssd-guard
   ```
-- **Manual clone:** Delete `~/.gemini/config/plugins/antigravity-ssd-guard`.
+- **Manual clone:** Delete `~/.gemini/config/plugins/antigravity-ssd-guard` (or `~/.gemini/config/plugins/ssd-guard`).
 
 ---
 
 ## FAQ & Troubleshooting
 
 <details>
-<summary><strong>Does this bug affect Windows and Linux, or only macOS?</strong></summary>
+<summary><strong>Which Antigravity versions are affected vs. fixed?</strong></summary>
 
-All three platforms are affected. It was originally reported on macOS (Antigravity v2.36.0 & v2.37.0), independently reproduced on Linux (`agy` CLI v1.5.30), and empirically confirmed on Windows (Antigravity Desktop v2.40.0). Every platform uses the same `~/.gemini/antigravity*/brain/<id>/.system_generated/tasks/task-*.log` layout.
+All three platforms (macOS, Linux, Windows) were affected through **Antigravity Desktop v2.40.0** and **`agy` CLI v1.5.30**. Google shipped incremental append (`O_APPEND`) and SQLite step-deduplication fixes in:
+- **Antigravity Desktop App:** **v2.40.1** (Dec 14, 2026) and **v2.41.1+** / **v2.42.0+** (Dec 15–17, 2026). *(Note: interim v2.41.0 briefly shipped without the cherry-pick; update to v2.41.1+.)*
+- **Antigravity CLI (`agy`):** **v1.5.31+** (Dec 15, 2026, via `agy update`).
+
+Because Antigravity rolls out updates gradually and auto-updaters can replace binaries on disk while an older `language_server` or `agy` process remains running in memory, always **fully restart** Antigravity / `agy` after updating and optionally confirm with `ssd_patch_check.py`.
 </details>
 
 <details>
@@ -206,14 +238,16 @@ Windows `Win32_Process.WriteTransferCount` includes inter-process pipe/Mojo IPC 
 ```bash
 python3 tests/test_ssd_guard.py
 ```
-Covers manifest schema validation, 32 `PreToolUse` test cases, `PreInvocation` zero-write & debounce invariants, native `hooks.json` shell execution (`sh -c` / `cmd /c`), `ssd_safe_run.py` 5 MB single-line truncation, `ssd_audit.py` protected-file cleanup invariants, and `ssd_patch_check.py` verdict classification.
+Covers 12 test groups: manifest schema validation, 69 `PreToolUse` unit/bypass/redirection cases, Windows trailing-backslash quote masking & ReDoS protection, `PreInvocation` zero-write & debounce invariants, native `hooks.json` shell execution (`sh -c` / `cmd /c`), `ssd_safe_run.py` log/byte-cap/Ctrl-C edge cases, `ssd_audit.py` Win32 `ctypes` handle signatures, Linux `proc` & cleanup invariants, and `ssd_patch_check.py` `--probe-log` isolation & verdict classification.
 </details>
 
 ---
 
 ## References & Credits
 
+- Official Antigravity fix release notes: [Antigravity Changelog (`v2.40.1`, `v2.41.1`, `v2.42.0`)](https://antigravity.google/docs/changelog) (CLI `agy` fixed in `v1.5.31+`)
 - Upstream bug report & forensic investigation: [Google AI Developers Forum #208954 — *Antigravity is about to kill my SSD*](https://discuss.ai.google.dev/t/antigravity-is-about-to-kill-my-ssd/208954)
+- CLI bug tracker & cross-platform measurements: [google-antigravity/antigravity-cli#1641](https://github.com/google-antigravity/antigravity-cli/issues/1641)
 - Official Antigravity Plugin Documentation: [antigravity.google/docs/plugins](https://antigravity.google/docs/plugins)
 
 ## License
