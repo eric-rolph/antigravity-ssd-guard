@@ -45,16 +45,30 @@ SESSION_SCAN_BUDGET_SEC = 1.5
 SIZE_BUCKETS_MB = (2, 5, 10, 25, 50, 100, 250, 500, 1024)
 
 # Explicit escape hatch / own tooling exemptions
-EXEMPT_RE = re.compile(
-    r"(?:#\s*ssd-guard-ok\b|\bSSD_GUARD_BYPASS\s*=\s*1\b|"
-    r"\bssd_safe_run\.py\b|\bssd_audit\.py\b|\bssd_patch_check\.py\b)",
+GUARD_SCRIPT_NAMES = frozenset(
+    {"ssd_safe_run.py", "ssd_audit.py", "ssd_patch_check.py"}
+)
+COMMENT_ESCAPE_RE = re.compile(r"(?:^|\s)#\s*ssd-guard-ok\b", re.I)
+ENV_BYPASS_ASSIGN_RE = re.compile(
+    r"^(?:(?:export|set)\s+)?(?:\$env:)?SSD_GUARD_BYPASS\s*=\s*1(?:\s|$)",
+    re.I,
+)
+ENV_BYPASS_PREFIX_RE = re.compile(
+    r"^(?:\$env:)?SSD_GUARD_BYPASS\s*=\s*1\s+",
+    re.I,
+)
+BENIGN_SETUP_CMD_RE = re.compile(
+    r"^(?:cd|chdir|pushd|popd|Set-Location|sl|Push-Location|Pop-Location)(?:\s|$)|"
+    r"^(?:export|unset)\s+[A-Za-z_][A-Za-z0-9_]*(?:=.*)?$|"
+    r"^(?:set\s+)?[A-Za-z_][A-Za-z0-9_]*=[^\s|;&]*$|"
+    r"^\$env:[A-Za-z_][A-Za-z0-9_]*\s*=",
     re.I,
 )
 
 # --- Output redirection detection ---
 # PowerShell all-stream (*> / *>>) and bash all-stream (&> / &>>) redirects
 ALL_STREAM_REDIRECT_RE = re.compile(
-    r"(?:^|[\s\"'\)])(?:\*|&)>>?\s*(?!&[12]\b)(?:\"[^\"]*\"|'[^']*'|[^\s|;&<>]+)",
+    r"(?:^|(?<![|<>=]))(?:\*|&)>>?\s*(?!&[12]\b)(?:\"[^\"]*\"|'[^']*'|[^\s|;&<>]+)",
     re.I,
 )
 
@@ -62,6 +76,25 @@ ALL_STREAM_REDIRECT_RE = re.compile(
 STDOUT_FILE_REDIRECT_RE = re.compile(
     r"(?<![-<>=2\*&])(?:(?<!\w)1)?>>?\s*(?!&[12]\b)"
     r"(?:\"[^\"]*\"|'[^']*'|\$null|/dev/null|NUL\b|[^\s|;&<>\"']+)",
+    re.I,
+)
+
+# Stderr file redirect (2> file, 2>> file, excluding 2>&1 / 2>&2)
+STDERR_FILE_REDIRECT_RE = re.compile(
+    r"(?<![\w-])2>>?\s*(?!&[12]\b)"
+    r"(?:\"[^\"]*\"|'[^']*'|\$null|/dev/null|NUL\b|[^\s|;&<>\"']+)",
+    re.I,
+)
+
+# Stderr merge into stdout (2>&1, *>&1)
+STDERR_MERGE_RE = re.compile(r"(?:(?<![\w-])2>&1|\*>&1)(?=\s|[|;&]|$)", re.I)
+
+# Combined left-to-right redirection scanner for POSIX/cmd/pwsh fd order
+REDIR_TOKEN_RE = re.compile(
+    r"(?P<all>(?:^|(?<![|<>=]))(?:\*|&)>>?\s*(?!&[12]\b)(?:\"[^\"]*\"|'[^']*'|[^\s|;&<>]+))|"
+    r"(?P<err_merge>(?:(?<![\w-])2>&1|\*>&1)(?=\s|[|;&]|$))|"
+    r"(?P<err_file>(?<![\w-])2>>?\s*(?!&[12]\b)(?:\"[^\"]*\"|'[^']*'|\$null|/dev/null|NUL\b|[^\s|;&<>\"']+))|"
+    r"(?P<out_file>(?<![-<>=2\*&])(?:(?<!\w)1)?>>?\s*(?!&[12]\b)(?:\"[^\"]*\"|'[^']*'|\$null|/dev/null|NUL\b|[^\s|;&<>\"']+))",
     re.I,
 )
 
@@ -77,11 +110,16 @@ PWSH_STDOUT_SINK_RE = re.compile(
     r"\|\s*(?:Out-File|Out-Null|Set-Content|Add-Content)\b",
     re.I,
 )
+PWSH_SINK_STAGE_RE = re.compile(
+    r"^(?:Out-File|Out-Null|Set-Content|Add-Content)\b",
+    re.I,
+)
 
-# Detached Start-Process (safe unless -NoNewWindow without -RedirectStandardOutput)
-START_PROCESS_RE = re.compile(r"(?:^|[;&|\r\n]\s*)(?:Start-Process|saps)\b", re.I)
+# Detached Start-Process (safe unless -NoNewWindow without -RedirectStandardOutput/-RedirectStandardError)
+START_PROCESS_RE = re.compile(r"^(?:&\s*)?(?:Start-Process|saps)\b", re.I)
 START_PROCESS_NO_NEW_WINDOW_RE = re.compile(r"-NoNewWindow\b", re.I)
 START_PROCESS_REDIR_OUT_RE = re.compile(r"-RedirectStandardOutput\b", re.I)
+START_PROCESS_REDIR_ERR_RE = re.compile(r"-RedirectStandardError\b", re.I)
 
 # --- Byte / column bounding detection for searches ---
 BYTE_OR_COL_CAP_MASKED_RE = re.compile(
@@ -94,10 +132,14 @@ BYTE_OR_COL_CAP_MASKED_RE = re.compile(
     re.I,
 )
 
-# PowerShell pipeline truncation (may appear inside "$($_.Line.Substring(...))")
+# PowerShell pipeline truncation (applied strictly on masked text)
 PWSH_LINE_TRUNC_RE = re.compile(
     r"\|\s*(?:ForEach-Object|foreach|%)\s*\{[^}]*(?:\.Substring\s*\(|\[0\.\.\d+\])",
     re.I | re.S,
+)
+PWSH_FOREACH_STAGE_RE = re.compile(
+    r"\|\s*(?:ForEach-Object|foreach|%)\s*\{",
+    re.I,
 )
 
 LINE_COUNT_ONLY_CAP_RE = re.compile(
@@ -107,19 +149,136 @@ LINE_COUNT_ONLY_CAP_RE = re.compile(
 )
 
 # --- Command-boundary search matchers ---
-CMD_SEP_RE = re.compile(r"(?:^|[;&|\r\n]+)\s*")
-
 RG_CMD_RE = re.compile(r"^(?:rg(?:\.exe)?)\b(.*)$", re.I)
 GREP_CMD_RE = re.compile(r"^(?:(?:e|f)?grep(?:\.exe)?)\b(.*)$", re.I)
-GIT_GREP_CMD_RE = re.compile(r"^git(?:\.exe)?\s+(?:-[^\n;&|]*\s+)*grep\b(.*)$", re.I)
+GIT_GREP_CMD_RE = re.compile(
+    r"^git(?:\.exe)?\s+(?:-[^\s;&|]+\s+(?:[^\s;&|-][^\s;&|]*\s+)?)*grep\b(.*)$",
+    re.I,
+)
 FINDSTR_CMD_RE = re.compile(r"^findstr(?:\.exe)?\b(.*)$", re.I)
 SELECT_STRING_CMD_RE = re.compile(r"^(?:Select-String|sls)\b(.*)$", re.I)
 
 PWSH_RECURSE_RE = re.compile(
-    r"(?:(?:Get-ChildItem|gci|ls|dir)\b[^\n;&|]*-Recurse\b|"
+    r"(?:(?:Get-ChildItem|gci|ls|dir)\b[^\n;&|]*-(?:Recurse|rec(?:u(?:rse?)?)?|r|s)\b|"
     r"-Path\s+[^\n;&|]*\*\*)",
     re.I,
 )
+
+_WIN_DRIVE_OR_UNC_RE = re.compile(r"^(?:[A-Za-z]:(?:$|\\)|\\\\|\.\.?\\)")
+_SIMPLE_DIR_BACKSLASH_RE = re.compile(r"^[A-Za-z0-9_.\-]+$")
+_BOUNDARY_AFTER_QUOTE = frozenset((" ", "\t", "\r", "\n", "|", "&", ";", ">", "<"))
+
+
+def _has_unpaired_double_quote_after(cmd: str, start: int) -> bool:
+    """Return True if cmd[start:] contains an unpaired unescaped double quote."""
+    i = start
+    n = len(cmd)
+    while i < n:
+        ch = cmd[i]
+        if ch == "'":
+            i += 1
+            while i < n:
+                if cmd[i] == "'" and i + 1 < n and cmd[i + 1] == "'":
+                    i += 2
+                    continue
+                if cmd[i] == "'":
+                    i += 1
+                    break
+                i += 1
+        elif ch == '"':
+            qstart = i
+            i += 1
+            closed = False
+            while i < n:
+                if cmd[i] == "`" and i + 1 < n:
+                    i += 2
+                    continue
+                if cmd[i] == "\\":
+                    if i + 1 < n and cmd[i + 1] == '"':
+                        inner = cmd[qstart + 1 : i]
+                        after = i + 2
+                        if _WIN_DRIVE_OR_UNC_RE.match(inner) and (
+                            after == n or cmd[after] in _BOUNDARY_AFTER_QUOTE
+                        ):
+                            closed = True
+                            i += 2
+                            break
+                        i += 2
+                        continue
+                    if i + 1 < n:
+                        i += 2
+                        continue
+                if cmd[i] == '"':
+                    closed = True
+                    i += 1
+                    break
+                i += 1
+            if not closed:
+                return True
+        else:
+            i += 1
+    return False
+
+
+def _is_windows_path_closing_quote(
+    cmd: str,
+    quote_start: int,
+    backslash_idx: int,
+    had_escaped_quote: bool,
+) -> bool:
+    """Detect whether `\"` is a Windows path ending in `\\` rather than escaped quote."""
+    if had_escaped_quote:
+        return False
+    after_idx = backslash_idx + 2
+    n = len(cmd)
+    if after_idx < n and cmd[after_idx] not in _BOUNDARY_AFTER_QUOTE:
+        if cmd[after_idx] != ")" or (after_idx + 1 < n and cmd[after_idx + 1] == '"'):
+            return False
+    inner = cmd[quote_start + 1 : backslash_idx]
+    if _WIN_DRIVE_OR_UNC_RE.match(inner):
+        return True
+    if "\\" in inner and not inner.startswith('\\"'):
+        return not _has_unpaired_double_quote_after(cmd, after_idx)
+    if _SIMPLE_DIR_BACKSLASH_RE.match(inner):
+        return not _has_unpaired_double_quote_after(cmd, after_idx)
+    return False
+
+
+def _consume_quoted_literal(cmd: str, quote_idx: int) -> int:
+    """Advance past a single- or double-quoted literal starting at quote_idx."""
+    n = len(cmd)
+    q = cmd[quote_idx]
+    i = quote_idx + 1
+    if q == '"':
+        had_escaped_quote = False
+        while i < n:
+            ch = cmd[i]
+            if ch == "`" and i + 1 < n:
+                if cmd[i + 1] == '"':
+                    had_escaped_quote = True
+                i += 2
+                continue
+            if ch == "\\" and i + 1 < n:
+                if cmd[i + 1] == '"':
+                    if _is_windows_path_closing_quote(cmd, quote_idx, i, had_escaped_quote):
+                        return i + 2
+                    had_escaped_quote = True
+                    i += 2
+                    continue
+                i += 2
+                continue
+            if ch == '"':
+                return i + 1
+            i += 1
+        return n
+    while i < n:
+        if cmd[i] == "'" and i + 1 < n and cmd[i + 1] == "'":
+            i += 2
+            continue
+        if cmd[i] == "'":
+            return i + 1
+        i += 1
+    return n
 
 
 def _mask_quoted_strings(cmd: str) -> str:
@@ -134,64 +293,402 @@ def _mask_quoted_strings(cmd: str) -> str:
     n = len(cmd)
     while i < n:
         ch = cmd[i]
-        if ch == '"':
-            out.append('"')
-            i += 1
-            while i < n:
-                if cmd[i] in ("\\", "`") and i + 1 < n:
-                    i += 2
-                    continue
-                if cmd[i] == '"':
-                    out.append('"')
-                    i += 1
-                    break
-                i += 1
-        elif ch == "'":
-            out.append("'")
-            i += 1
-            while i < n:
-                if cmd[i] == "'" and i + 1 < n and cmd[i + 1] == "'":
-                    i += 2
-                    continue
-                if cmd[i] == "'":
-                    out.append("'")
-                    i += 1
-                    break
-                i += 1
+        if ch in ('"', "'"):
+            end = _consume_quoted_literal(cmd, i)
+            out.append(ch)
+            if end > i + 1 and cmd[end - 1] == ch:
+                out.append(ch)
+            i = end
         else:
             out.append(ch)
             i += 1
     return "".join(out)
 
 
-def has_stdout_sink(cmd: str) -> bool:
-    """True if stdout is redirected to a file/null sink rather than task-*.log."""
-    masked = _mask_quoted_strings(cmd)
-    if ALL_STREAM_REDIRECT_RE.search(masked):
+def _depth0_view(masked_seg: str) -> str:
+    """Replace nested `(...)` / `{...}` bodies in a masked string with `()` / `{}`."""
+    out: list[str] = []
+    i = 0
+    n = len(masked_seg)
+    depth = 0
+    while i < n:
+        ch = masked_seg[i]
+        if ch in ('"', "'"):
+            end = _consume_quoted_literal(masked_seg, i)
+            if depth == 0:
+                out.append(masked_seg[i:end])
+            i = end
+            continue
+        if ch in ("(", "{"):
+            if depth == 0:
+                out.append(ch)
+            depth += 1
+        elif ch in (")", "}"):
+            if depth > 0:
+                depth -= 1
+                if depth == 0:
+                    out.append(ch)
+            else:
+                out.append(ch)
+        elif depth == 0:
+            out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _unwrap_outer_group(seg: str) -> str | None:
+    """If seg is a bare `(...)`, `{...}`, or `& {...}` group with no trailing ops, unwrap it."""
+    s = seg.strip()
+    if s.startswith("&"):
+        rest = s[1:].strip()
+        if rest.startswith("{"):
+            s = rest
+    if not s or s[0] not in ("(", "{"):
+        return None
+    open_ch = s[0]
+    close_ch = ")" if open_ch == "(" else "}"
+    i = 0
+    n = len(s)
+    depth = 0
+    while i < n:
+        ch = s[i]
+        if ch in ('"', "'"):
+            i = _consume_quoted_literal(s, i)
+            continue
+        if ch == open_ch:
+            depth += 1
+        elif ch == close_ch:
+            depth -= 1
+            if depth == 0:
+                if i == n - 1:
+                    return s[1:-1].strip()
+                return None
+        i += 1
+    return None
+
+
+def _split_top_level_segments_raw(cmd: str) -> list[str]:
+    """Split raw command into top-level segments on &&, ||, ;, newline, or standalone &."""
+    raw_segs: list[str] = []
+    start = 0
+    i = 0
+    n = len(cmd)
+    depth = 0
+    while i < n:
+        ch = cmd[i]
+        if ch in ('"', "'"):
+            i = _consume_quoted_literal(cmd, i)
+            continue
+        if ch in ("(", "{"):
+            depth += 1
+            i += 1
+            continue
+        if ch in (")", "}"):
+            if depth > 0:
+                depth -= 1
+            i += 1
+            continue
+        if depth == 0:
+            if cmd[i : i + 2] in ("&&", "||"):
+                piece = cmd[start:i].strip()
+                if piece:
+                    raw_segs.append(piece)
+                i += 2
+                start = i
+                continue
+            if ch in (";", "\r", "\n"):
+                piece = cmd[start:i].strip()
+                if piece:
+                    raw_segs.append(piece)
+                i += 1
+                start = i
+                continue
+            if ch == "&":
+                prev_ch = cmd[i - 1] if i > 0 else ""
+                next_ch = cmd[i + 1] if i + 1 < n else ""
+                before_in_seg = cmd[start:i].strip()
+                # Skip redirections (`>&`, `<&`, `&>`, `&>>`) and leading pwsh `&` call op
+                if (
+                    before_in_seg
+                    and prev_ch not in (">", "<", "|")
+                    and next_ch != ">"
+                ):
+                    raw_segs.append(before_in_seg)
+                    i += 1
+                    start = i
+                    continue
+        i += 1
+    tail = cmd[start:].strip()
+    if tail:
+        raw_segs.append(tail)
+
+    out: list[str] = []
+    for seg in raw_segs:
+        inner = _unwrap_outer_group(seg)
+        if inner is not None:
+            if inner:
+                out.extend(_split_top_level_segments_raw(inner))
+        else:
+            out.append(seg)
+    return out
+
+
+def _split_pipeline_stages(seg: str) -> list[str]:
+    """Split a single command segment on top-level `|` or `|&` pipeline operators."""
+    stages: list[str] = []
+    start = 0
+    i = 0
+    n = len(seg)
+    depth = 0
+    while i < n:
+        ch = seg[i]
+        if ch in ('"', "'"):
+            i = _consume_quoted_literal(seg, i)
+            continue
+        if ch in ("(", "{"):
+            depth += 1
+            i += 1
+            continue
+        if ch in (")", "}"):
+            if depth > 0:
+                depth -= 1
+            i += 1
+            continue
+        if depth == 0 and ch == "|":
+            if i + 1 < n and seg[i + 1] == "|":
+                i += 2
+                continue
+            piece = seg[start:i].strip()
+            if piece:
+                stages.append(piece)
+            i += 2 if (i + 1 < n and seg[i + 1] == "&") else 1
+            start = i
+            continue
+        i += 1
+    tail = seg[start:].strip()
+    if tail:
+        stages.append(tail)
+    return stages
+
+
+def _tokenize_segment_head(raw_seg: str) -> list[str]:
+    """Tokenize leading argv words of a shell command segment (quote-aware)."""
+    tokens: list[str] = []
+    i = 0
+    n = len(raw_seg)
+    while i < n and len(tokens) < 16:
+        while i < n and raw_seg[i].isspace():
+            i += 1
+        if i >= n:
+            break
+        buf: list[str] = []
+        while i < n and not raw_seg[i].isspace():
+            ch = raw_seg[i]
+            if ch in ('"', "'"):
+                end = _consume_quoted_literal(raw_seg, i)
+                if end > i + 1 and raw_seg[end - 1] == ch:
+                    buf.append(raw_seg[i + 1 : end - 1])
+                else:
+                    buf.append(raw_seg[i + 1 : end])
+                i = end
+            else:
+                buf.append(ch)
+                i += 1
+        tok = "".join(buf)
+        if tok:
+            tokens.append(tok)
+    return tokens
+
+
+def _is_guard_script_segment(raw_seg: str) -> bool:
+    """Return True iff raw_seg directly executes one of the ssd-guard scripts."""
+    tokens = _tokenize_segment_head(raw_seg)
+    if not tokens:
+        return False
+    idx = 0
+    if tokens[idx] == "&":
+        idx += 1
+    # Skip leading POSIX env assignments or `env` wrapper
+    while idx < len(tokens):
+        t = tokens[idx]
+        if t == "env":
+            idx += 1
+            while idx < len(tokens) and (
+                tokens[idx].startswith("-") or "=" in tokens[idx]
+            ):
+                if tokens[idx] in ("-u", "--unset") and idx + 1 < len(tokens):
+                    idx += 2
+                else:
+                    idx += 1
+            continue
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", t):
+            idx += 1
+            continue
+        break
+    if idx >= len(tokens):
+        return False
+
+    tok0 = tokens[idx]
+    base0 = tok0.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    if base0 in GUARD_SCRIPT_NAMES:
         return True
-    if STDOUT_FILE_REDIRECT_RE.search(masked):
-        return True
-    if PWSH_STDOUT_SINK_RE.search(masked):
-        return True
-    if START_PROCESS_RE.search(masked):
-        if START_PROCESS_REDIR_OUT_RE.search(masked) or not START_PROCESS_NO_NEW_WINDOW_RE.search(masked):
+
+    # Support `uv run [python] <guard_script.py>`
+    if base0 in ("uv", "uv.exe") and idx + 1 < len(tokens) and tokens[idx + 1] == "run":
+        idx += 2
+        while idx < len(tokens) and tokens[idx].startswith("-"):
+            if tokens[idx] in ("--with", "--python", "-p") and idx + 1 < len(tokens):
+                idx += 2
+            else:
+                idx += 1
+        if idx >= len(tokens):
+            return False
+        tok0 = tokens[idx]
+        base0 = tok0.replace("\\", "/").rsplit("/", 1)[-1].lower()
+        if base0 in GUARD_SCRIPT_NAMES:
             return True
-    return False
+
+    # Check Python interpreter (`python`, `python3`, `python3.13`, `py`, etc.)
+    is_py_launcher = base0 in ("py", "py.exe")
+    is_python = bool(
+        re.match(r"^python(?:\d+(?:\.\d+)?)?(?:\.exe)?$", base0, re.I)
+    ) or is_py_launcher
+    if not is_python:
+        return False
+
+    idx += 1
+    if is_py_launcher and idx < len(tokens) and re.match(r"^-\d+(?:\.\d+)?$", tokens[idx]):
+        idx += 1
+
+    while idx < len(tokens):
+        flag = tokens[idx]
+        if flag == "--":
+            idx += 1
+            break
+        if not flag.startswith("-"):
+            break
+        if flag in ("-c", "-m") or (
+            not flag.startswith("--") and any(c in flag[1:] for c in ("c", "m"))
+        ):
+            return False
+        if flag in ("-W", "-X", "--check-hash-based-pycs"):
+            idx += 2
+        else:
+            idx += 1
+
+    if idx >= len(tokens):
+        return False
+    script_base = tokens[idx].replace("\\", "/").rsplit("/", 1)[-1].lower()
+    return script_base in GUARD_SCRIPT_NAMES
+
+
+def _stage_has_stdout_sink(masked_stage: str) -> bool:
+    d0 = _depth0_view(masked_stage)
+    if START_PROCESS_RE.match(d0.strip()):
+        return bool(
+            START_PROCESS_REDIR_OUT_RE.search(d0)
+            or not START_PROCESS_NO_NEW_WINDOW_RE.search(d0)
+        )
+    return bool(ALL_STREAM_REDIRECT_RE.search(d0) or STDOUT_FILE_REDIRECT_RE.search(d0))
+
+
+def _seg_has_stdout_sink(masked_seg: str) -> bool:
+    """True if this single segment/pipeline redirects stdout to a file/null sink."""
+    d0 = _depth0_view(masked_seg)
+    if PWSH_STDOUT_SINK_RE.search(d0):
+        return True
+    stages = _split_pipeline_stages(masked_seg)
+    if not stages:
+        return False
+    if _stage_has_stdout_sink(stages[-1]):
+        return True
+    # Check if an earlier stage redirected via Start-Process or explicit `>`
+    return any(_stage_has_stdout_sink(st) for st in stages[:-1])
+
+
+def _stage_eval_redirection(masked_stage: str) -> tuple[bool, bool, bool]:
+    """Evaluate left-to-right redirection on a single stage.
+
+    Returns `(stdout_to_file, stderr_to_file, stderr_merged_to_stdout)`.
+    """
+    d0 = _depth0_view(masked_stage)
+    stdout_ok = False
+    stderr_ok = False
+    stderr_merged = False
+
+    for m in REDIR_TOKEN_RE.finditer(d0):
+        kind = m.lastgroup
+        if kind == "all":
+            stdout_ok = True
+            stderr_ok = True
+            stderr_merged = False
+        elif kind == "out_file":
+            stdout_ok = True
+        elif kind == "err_file":
+            stderr_ok = True
+            stderr_merged = False
+        elif kind == "err_merge":
+            if stdout_ok:
+                stderr_ok = True
+                stderr_merged = False
+            else:
+                stderr_ok = False
+                stderr_merged = True
+    return stdout_ok, stderr_ok, stderr_merged
+
+
+def _seg_has_full_output_redirection(masked_seg: str) -> bool:
+    """True if BOTH stdout and stderr of this segment are redirected away from task-*.log."""
+    stages = _split_pipeline_stages(masked_seg)
+    if not stages:
+        return False
+
+    if len(stages) == 1:
+        s0 = _depth0_view(stages[0]).strip()
+        if START_PROCESS_RE.match(s0):
+            if not START_PROCESS_NO_NEW_WINDOW_RE.search(s0):
+                return True
+            return bool(
+                START_PROCESS_REDIR_OUT_RE.search(s0)
+                and START_PROCESS_REDIR_ERR_RE.search(s0)
+            )
+        out_ok, err_ok, _ = _stage_eval_redirection(stages[0])
+        return out_ok and err_ok
+
+    # Multi-stage pipeline: every upstream stage must redirect or merge stderr,
+    # and the final stage must capture stdout (and stderr unless pwsh sink cmdlet).
+    merged_from_upstream = True
+    for st in stages[:-1]:
+        _, err_ok, err_merged = _stage_eval_redirection(st)
+        if not (err_ok or err_merged):
+            return False
+        if not err_merged:
+            merged_from_upstream = merged_from_upstream and err_ok
+
+    last_d0 = _depth0_view(stages[-1]).strip()
+    if PWSH_SINK_STAGE_RE.match(last_d0):
+        return True
+    last_out, last_err, _ = _stage_eval_redirection(stages[-1])
+    return last_out and last_err and merged_from_upstream
+
+
+def has_stdout_sink(cmd: str) -> bool:
+    """True if stdout is redirected to a file/null sink in every command segment."""
+    segments = _split_top_level_segments_raw(cmd)
+    if not segments:
+        return False
+    return all(_seg_has_stdout_sink(_mask_quoted_strings(seg)) for seg in segments)
 
 
 def has_full_output_redirection(cmd: str) -> bool:
-    """True if BOTH stdout and stderr are redirected away from task-*.log."""
-    masked = _mask_quoted_strings(cmd)
-    if ALL_STREAM_REDIRECT_RE.search(masked):
-        return True
-    if START_PROCESS_RE.search(masked):
-        if START_PROCESS_REDIR_OUT_RE.search(masked) or not START_PROCESS_NO_NEW_WINDOW_RE.search(masked):
-            return True
-    if (STDOUT_FILE_REDIRECT_RE.search(masked) or PWSH_STDOUT_SINK_RE.search(masked)) and (
-        STDERR_REDIRECT_RE.search(masked)
-    ):
-        return True
-    return False
+    """True if BOTH stdout and stderr are redirected away from task-*.log in every segment."""
+    segments = _split_top_level_segments_raw(cmd)
+    if not segments:
+        return False
+    return all(
+        _seg_has_full_output_redirection(_mask_quoted_strings(seg))
+        for seg in segments
+    )
 
 
 def _short_flag_chars(args_str: str) -> set[str]:
@@ -204,146 +701,276 @@ def _short_flag_chars(args_str: str) -> set[str]:
     return chars
 
 
-def _split_segments(masked_cmd: str) -> list[str]:
-    """Split a quote-masked shell command line into command segments."""
-    return [seg.strip() for seg in CMD_SEP_RE.split(masked_cmd) if seg.strip()]
+def _mask_pwsh_foreach_subexpr(raw_seg: str) -> str:
+    """Mask quotes in raw_seg, exposing only `$(...)` inside unquoted ForEach-Object blocks."""
+    out: list[str] = []
+    i = 0
+    n = len(raw_seg)
+    while i < n:
+        ch = raw_seg[i]
+        if ch in ('"', "'"):
+            end = _consume_quoted_literal(raw_seg, i)
+            out.append(ch)
+            if end > i + 1 and raw_seg[end - 1] == ch:
+                out.append(ch)
+            i = end
+            continue
+        if ch == "|":
+            m = re.match(r"\|\s*(?:ForEach-Object|foreach|%)\s*\{", raw_seg[i:], re.I)
+            if m:
+                out.append(m.group(0))
+                i += len(m.group(0))
+                brace_depth = 1
+                while i < n and brace_depth > 0:
+                    bch = raw_seg[i]
+                    if bch == "'":
+                        end = _consume_quoted_literal(raw_seg, i)
+                        out.append("''")
+                        i = end
+                    elif bch == '"':
+                        end = _consume_quoted_literal(raw_seg, i)
+                        inner = raw_seg[i + 1 : end - (1 if end > i + 1 and raw_seg[end - 1] == '"' else 0)]
+                        # Preserve only $(...) subexpressions inside PowerShell "..."
+                        sub_idx = 0
+                        sub_n = len(inner)
+                        while sub_idx < sub_n:
+                            if inner[sub_idx : sub_idx + 2] == "$(":
+                                pdepth = 1
+                                k = sub_idx + 2
+                                out.append("$(")
+                                while k < sub_n and pdepth > 0:
+                                    sch = inner[k]
+                                    if sch in ('"', "'"):
+                                        send = _consume_quoted_literal(inner, k)
+                                        out.append(sch + sch)
+                                        k = send
+                                        continue
+                                    if sch == "(":
+                                        pdepth += 1
+                                    elif sch == ")":
+                                        pdepth -= 1
+                                    out.append(sch)
+                                    k += 1
+                                sub_idx = k
+                            else:
+                                sub_idx += 1
+                        i = end
+                    else:
+                        if bch == "{":
+                            brace_depth += 1
+                        elif bch == "}":
+                            brace_depth -= 1
+                        out.append(bch)
+                        i += 1
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _seg_has_pwsh_line_trunc(raw_seg: str, masked_seg: str) -> bool:
+    if PWSH_LINE_TRUNC_RE.search(masked_seg):
+        return True
+    if PWSH_FOREACH_STAGE_RE.search(masked_seg):
+        subexpr_masked = _mask_pwsh_foreach_subexpr(raw_seg)
+        return bool(PWSH_LINE_TRUNC_RE.search(subexpr_masked))
+    return False
+
+
+def _strip_stage_prefixes(stage: str) -> str:
+    """Strip leading PowerShell `&` call operator or env var prefixes from a masked stage."""
+    s = stage.strip()
+    if s.startswith("&"):
+        s = s[1:].strip()
+    while True:
+        m = re.match(r"^[A-Za-z_][A-Za-z0-9_]*=[^\s|;&]*\s+(.*)$", s)
+        if not m:
+            break
+        s = m.group(1).strip()
+    return s
 
 
 def _check_unbounded_search(cmd: str) -> str | None:
     """Return a deny reason if cmd runs an unbounded recursive search, else None."""
-    masked = _mask_quoted_strings(cmd)
-    if (
-        has_stdout_sink(cmd)
-        or BYTE_OR_COL_CAP_MASKED_RE.search(masked)
-        or PWSH_LINE_TRUNC_RE.search(cmd)
-    ):
-        return None
+    segments = _split_top_level_segments_raw(cmd)
+    env_bypass = False
 
-    has_line_only_cap = bool(LINE_COUNT_ONLY_CAP_RE.search(masked))
-    line_cap_note = (
-        " Note: `head -n` / `Select-Object -First` only limits line count—a single "
-        "245 MB minified JSON line still passes straight through and triggers GB/s rewrites."
-        if has_line_only_cap
-        else ""
-    )
-
-    segments = _split_segments(masked)
-    has_pwsh_recurse = bool(PWSH_RECURSE_RE.search(masked))
-
-    for seg in segments:
-        # 1. ripgrep (recursive by default)
-        m = RG_CMD_RE.match(seg)
-        if m:
-            rest = m.group(1)
-            short = _short_flag_chars(rest)
-            if (
-                short & {"l", "c", "V", "h"}
-                or re.search(
-                    r"--(?:files|files-with-matches|files-without-match|count|"
-                    r"count-matches|version|help)\b",
-                    rest,
-                )
-            ):
-                continue
-            has_col = bool(
-                re.search(r"(?:--max-columns\b|(?:^|\s)-M\s*\d+)", rest)
-            )
-            has_fsize = bool(re.search(r"--max-filesize\b", rest))
-            if not (has_col and has_fsize):
-                return (
-                    "SSD-Guard blocked unbounded `rg` search to prevent Antigravity "
-                    "LogProgress full-log rewrite amplification."
-                    f"{line_cap_note} Add `--max-columns 300 --max-columns-preview "
-                    "--max-filesize 2M` (or use `-l`/`-c`, redirect to a file, or wrap "
-                    f'with `python "{SAFE_RUN_SCRIPT}" --cap-bytes 65536 --max-line-chars 300 -- ...`).'
-                )
+    for raw_seg in segments:
+        masked_seg = _mask_quoted_strings(raw_seg)
+        if ENV_BYPASS_ASSIGN_RE.match(masked_seg.strip()):
+            env_bypass = True
+            continue
+        if env_bypass:
+            continue
+        if (
+            _is_guard_script_segment(raw_seg)
+            or COMMENT_ESCAPE_RE.search(masked_seg)
+            or ENV_BYPASS_PREFIX_RE.match(masked_seg.strip())
+        ):
             continue
 
-        # 2. recursive grep / egrep / fgrep
-        m = GREP_CMD_RE.match(seg)
-        if m:
-            rest = m.group(1)
-            short = _short_flag_chars(rest)
-            is_recursive = bool(
-                short & {"r", "R"}
-                or re.search(r"--(?:recursive|dereference-recursive)\b", rest)
-            )
-            if not is_recursive:
-                continue
-            if (
-                short & {"l", "L", "c", "q"}
-                or re.search(
-                    r"--(?:files-with-matches|files-without-match|count|quiet|silent)\b",
-                    rest,
+        if (
+            _seg_has_stdout_sink(masked_seg)
+            or BYTE_OR_COL_CAP_MASKED_RE.search(masked_seg)
+            or _seg_has_pwsh_line_trunc(raw_seg, masked_seg)
+        ):
+            continue
+
+        has_line_only_cap = bool(LINE_COUNT_ONLY_CAP_RE.search(masked_seg))
+        line_cap_note = (
+            " Note: `head -n` / `Select-Object -First` only limits line count—a single "
+            "245 MB minified JSON line still passes straight through and triggers GB/s rewrites."
+            if has_line_only_cap
+            else ""
+        )
+
+        has_pwsh_recurse = bool(PWSH_RECURSE_RE.search(masked_seg))
+        stages = _split_pipeline_stages(masked_seg)
+
+        for raw_stage in stages:
+            seg = _strip_stage_prefixes(raw_stage)
+
+            # 1. ripgrep (recursive by default)
+            m = RG_CMD_RE.match(seg)
+            if m:
+                rest = m.group(1)
+                short = _short_flag_chars(rest)
+                if (
+                    short & {"l", "c", "V", "h"}
+                    or re.search(
+                        r"--(?:files|files-with-matches|files-without-match|count|"
+                        r"count-matches|version|help)\b",
+                        rest,
+                    )
+                ):
+                    continue
+                has_col = bool(
+                    re.search(r"(?:--max-columns\b|(?:^|\s)-M\s*\d+)", rest)
                 )
-            ):
+                has_fsize = bool(re.search(r"--max-filesize\b", rest))
+                if not (has_col and has_fsize):
+                    return (
+                        "SSD-Guard blocked unbounded `rg` search to prevent Antigravity "
+                        "LogProgress full-log rewrite amplification."
+                        f"{line_cap_note} Add `--max-columns 300 --max-columns-preview "
+                        "--max-filesize 2M` (or use `-l`/`-c`, redirect to a file, or wrap "
+                        f'with `python "{SAFE_RUN_SCRIPT}" --cap-bytes 65536 --max-line-chars 300 -- ...`).'
+                    )
                 continue
-            return (
-                "SSD-Guard blocked unbounded recursive `grep` to prevent Antigravity "
-                "LogProgress full-log rewrite amplification."
-                f"{line_cap_note} Either use `-l`/`-c`, pipe through `| head -c 65536`, "
-                "redirect to a file, use `rg --max-columns 300 --max-columns-preview "
-                f'--max-filesize 2M`, or wrap with `python "{SAFE_RUN_SCRIPT}" '
-                "--cap-bytes 65536 --max-line-chars 300 -- ...`."
-            )
 
-        # 3. git grep (recursive over tracked files)
-        m = GIT_GREP_CMD_RE.match(seg)
-        if m:
-            rest = m.group(1)
-            short = _short_flag_chars(rest)
-            if (
-                short & {"l", "c", "q"}
-                or re.search(
-                    r"--(?:files-with-matches|name-only|count|quiet)\b",
-                    rest,
+            # 2. recursive grep / egrep / fgrep
+            m = GREP_CMD_RE.match(seg)
+            if m:
+                rest = m.group(1)
+                short = _short_flag_chars(rest)
+                is_recursive = bool(
+                    short & {"r", "R"}
+                    or re.search(r"--(?:recursive|dereference-recursive)\b", rest)
                 )
-            ):
-                continue
-            return (
-                "SSD-Guard blocked unbounded `git grep` to prevent minified tracked "
-                "files from bloating task-*.log."
-                f"{line_cap_note} Use `-l`/`-c`, redirect to a file, pipe through "
-                f'`head -c 65536`, or wrap with `python "{SAFE_RUN_SCRIPT}" '
-                "--cap-bytes 65536 --max-line-chars 300 -- ...`."
-            )
+                if not is_recursive:
+                    continue
+                if (
+                    short & {"l", "L", "c", "q"}
+                    or re.search(
+                        r"--(?:files-with-matches|files-without-match|count|quiet|silent)\b",
+                        rest,
+                    )
+                ):
+                    continue
+                return (
+                    "SSD-Guard blocked unbounded recursive `grep` to prevent Antigravity "
+                    "LogProgress full-log rewrite amplification."
+                    f"{line_cap_note} Either use `-l`/`-c`, pipe through `| head -c 65536`, "
+                    "redirect to a file, use `rg --max-columns 300 --max-columns-preview "
+                    f'--max-filesize 2M`, or wrap with `python "{SAFE_RUN_SCRIPT}" '
+                    "--cap-bytes 65536 --max-line-chars 300 -- ...`."
+                )
 
-        # 4. Windows recursive findstr /s
-        m = FINDSTR_CMD_RE.match(seg)
-        if m:
-            rest = m.group(1)
-            is_rec = bool(re.search(r"(?:^|\s)/[a-zA-Z]*s[a-zA-Z]*(?=\s|$)", rest, re.I))
-            if not is_rec:
-                continue
-            is_names_only = bool(
-                re.search(r"(?:^|\s)/[a-zA-Z]*m[a-zA-Z]*(?=\s|$)", rest, re.I)
-            )
-            if is_names_only:
-                continue
-            return (
-                "SSD-Guard blocked unbounded recursive `findstr /s`."
-                f"{line_cap_note} Use `/m` (filenames only), redirect to a file, or "
-                f'wrap with `python "{SAFE_RUN_SCRIPT}" --cap-bytes 65536 '
-                "--max-line-chars 300 -- ...`."
-            )
+            # 3. git grep (recursive over tracked files)
+            m = GIT_GREP_CMD_RE.match(seg)
+            if m:
+                rest = m.group(1)
+                short = _short_flag_chars(rest)
+                if (
+                    short & {"l", "c", "q"}
+                    or re.search(
+                        r"--(?:files-with-matches|name-only|count|quiet)\b",
+                        rest,
+                    )
+                ):
+                    continue
+                return (
+                    "SSD-Guard blocked unbounded `git grep` to prevent minified tracked "
+                    "files from bloating task-*.log."
+                    f"{line_cap_note} Use `-l`/`-c`, redirect to a file, pipe through "
+                    f'`head -c 65536`, or wrap with `python "{SAFE_RUN_SCRIPT}" '
+                    "--cap-bytes 65536 --max-line-chars 300 -- ...`."
+                )
 
-        # 5. PowerShell recursive Select-String / sls
-        m = SELECT_STRING_CMD_RE.match(seg)
-        if m:
-            rest = m.group(1)
-            if not (has_pwsh_recurse or re.search(r"\*\*", rest)):
-                continue
-            if re.search(r"-Quiet\b", rest, re.I):
-                continue
-            return (
-                "SSD-Guard blocked unbounded recursive `Select-String`."
-                f"{line_cap_note} Truncate lines (e.g., `| ForEach-Object {{ "
-                '"$($_.Path):$($_.LineNumber): $($_.Line.Substring(0, [Math]::Min(200, $_.Line.Length)))" }` '
-                "with `-First 50`), select `Path` only, redirect to a file, or wrap "
-                f'with `python "{SAFE_RUN_SCRIPT}" --cap-bytes 65536 --max-line-chars 300 -- ...`.'
-            )
+            # 4. Windows recursive findstr /s or findstr -s
+            m = FINDSTR_CMD_RE.match(seg)
+            if m:
+                rest = m.group(1)
+                is_rec = bool(
+                    re.search(r"(?:^|\s)[/-][a-zA-Z]*s[a-zA-Z]*(?=\s|$)", rest, re.I)
+                )
+                if not is_rec:
+                    continue
+                is_names_only = bool(
+                    re.search(r"(?:^|\s)[/-][a-zA-Z]*m[a-zA-Z]*(?=\s|$)", rest, re.I)
+                )
+                if is_names_only:
+                    continue
+                return (
+                    "SSD-Guard blocked unbounded recursive `findstr /s`."
+                    f"{line_cap_note} Use `/m` (filenames only), redirect to a file, or "
+                    f'wrap with `python "{SAFE_RUN_SCRIPT}" --cap-bytes 65536 '
+                    "--max-line-chars 300 -- ...`."
+                )
+
+            # 5. PowerShell recursive Select-String / sls
+            m = SELECT_STRING_CMD_RE.match(seg)
+            if m:
+                rest = m.group(1)
+                if not (has_pwsh_recurse or re.search(r"\*\*", rest)):
+                    continue
+                if re.search(r"-Quiet\b", rest, re.I):
+                    continue
+                return (
+                    "SSD-Guard blocked unbounded recursive `Select-String`."
+                    f"{line_cap_note} Truncate lines (e.g., `| ForEach-Object {{ "
+                    '"$($_.Path):$($_.LineNumber): $($_.Line.Substring(0, [Math]::Min(200, $_.Line.Length)))" }` '
+                    "with `-First 50`), select `Path` only, redirect to a file, or wrap "
+                    f'with `python "{SAFE_RUN_SCRIPT}" --cap-bytes 65536 --max-line-chars 300 -- ...`.'
+                )
 
     return None
+
+
+def _all_active_segments_redirected(cmd: str) -> bool:
+    """Return True if every non-setup, non-exempt segment redirects both stdout & stderr."""
+    segments = _split_top_level_segments_raw(cmd)
+    if not segments:
+        return True
+    env_bypass = False
+    for raw_seg in segments:
+        masked_seg = _mask_quoted_strings(raw_seg)
+        stripped = masked_seg.strip()
+        if ENV_BYPASS_ASSIGN_RE.match(stripped):
+            env_bypass = True
+            continue
+        if env_bypass:
+            continue
+        if (
+            _is_guard_script_segment(raw_seg)
+            or COMMENT_ESCAPE_RE.search(masked_seg)
+            or ENV_BYPASS_PREFIX_RE.match(stripped)
+            or BENIGN_SETUP_CMD_RE.match(stripped)
+        ):
+            continue
+        if not _seg_has_full_output_redirection(masked_seg):
+            return False
+    return True
 
 
 def handle_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
@@ -354,7 +981,7 @@ def handle_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
 
     args = tc.get("args") or {}
     cmd = str(args.get("CommandLine") or args.get("commandLine") or "").strip()
-    if not cmd or EXEMPT_RE.search(cmd):
+    if not cmd:
         return {"decision": "allow"}
 
     is_daemon = bool(args.get("IsDaemon") or args.get("isDaemon") or False)
@@ -371,7 +998,7 @@ def handle_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
             wait_ms = None
 
     # Trap 1: Unredirected daemon command (runs indefinitely -> unbounded O(T^2) rewrites)
-    if is_daemon and not has_full_output_redirection(cmd):
+    if is_daemon and not _all_active_segments_redirected(cmd):
         return {
             "decision": "deny",
             "reason": (
@@ -385,7 +1012,7 @@ def handle_pre_tool_use(payload: dict[str, Any]) -> dict[str, Any]:
         }
 
     # Trap 2: Unredirected intentionally backgrounded command (WaitMsBeforeAsync <= 1000)
-    if wait_ms is not None and wait_ms <= 1000 and not has_full_output_redirection(cmd):
+    if wait_ms is not None and wait_ms <= 1000 and not _all_active_segments_redirected(cmd):
         return {
             "decision": "deny",
             "reason": (
@@ -422,7 +1049,7 @@ def _scan_tasks_dir(
     tasks_dir: Path, now: float, active_window: float
 ) -> list[dict[str, Any]]:
     hits: list[dict[str, Any]] = []
-    if not tasks_dir.is_dir():
+    if tasks_dir.is_symlink() or not tasks_dir.is_dir():
         return hits
     try:
         with os.scandir(tasks_dir) as it:
@@ -430,8 +1057,10 @@ def _scan_tasks_dir(
                 name = entry.name
                 if not (name.startswith("task-") and name.endswith(".log")):
                     continue
+                if not entry.is_file(follow_symlinks=False):
+                    continue
                 try:
-                    st = entry.stat()
+                    st = entry.stat(follow_symlinks=False)
                 except OSError:
                     continue
                 age = max(0.0, now - st.st_mtime)
@@ -540,9 +1169,12 @@ def handle_session_start(payload: dict[str, Any]) -> dict[str, Any]:
                 for entry in it:
                     if time.perf_counter() - t0 > SESSION_SCAN_BUDGET_SEC:
                         break
-                    if not entry.is_dir():
+                    if not entry.is_dir(follow_symlinks=False):
                         continue
-                    tdir = Path(entry.path) / ".system_generated" / "tasks"
+                    sys_gen = Path(entry.path) / ".system_generated"
+                    if sys_gen.is_symlink() or not sys_gen.is_dir():
+                        continue
+                    tdir = sys_gen / "tasks"
                     hits.extend(_scan_tasks_dir(tdir, now, ACTIVE_WINDOW_GLOBAL_SEC))
         except OSError:
             continue

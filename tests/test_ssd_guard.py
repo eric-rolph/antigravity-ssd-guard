@@ -2,6 +2,8 @@
 """Cross-platform unit & integration test suite for antigravity-ssd-guard."""
 from __future__ import annotations
 
+import ctypes
+from ctypes import wintypes
 import json
 import os
 from pathlib import Path
@@ -11,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from unittest import mock
 
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 HOOK_SCRIPT = PLUGIN_ROOT / "scripts" / "ssd_guard_hook.py"
@@ -25,6 +28,7 @@ sys.path.insert(0, str(SCRIPTS_DIR))
 import ssd_guard_hook as hook  # noqa: E402
 import ssd_audit  # noqa: E402
 import ssd_patch_check  # noqa: E402
+import ssd_safe_run  # noqa: E402
 
 
 ALLOWED_PLUGIN_KEYS = {
@@ -352,6 +356,524 @@ def test_patch_check_classifier() -> None:
     print("[PASS] ssd_patch_check.py verdict classifier tests")
 
 
+def test_quote_masking_and_redos() -> None:
+    assert hook._mask_quoted_strings(r'rg "foo" "C:\repo\" > out.log') == 'rg "" "" > out.log'
+    assert hook._mask_quoted_strings(r'cd "C:\repo\" && rg "foo" .') == 'cd "" && rg "" .'
+    assert hook._mask_quoted_strings(r'cd "C:\" && npm run dev') == 'cd "" && npm run dev'
+    assert hook._mask_quoted_strings(r'cd "\\server\share\" && npm run dev') == 'cd "" && npm run dev'
+    assert hook._mask_quoted_strings(r'cd ".\src\" && rg "foo" .') == 'cd "" && rg "" .'
+    assert hook._mask_quoted_strings(r'robocopy "C:\src\" "D:\dst\" > out.log') == 'robocopy "" "" > out.log'
+    assert hook._mask_quoted_strings(r'python -c "print(\"a > b\")" && rg "foo" .') == 'python -c "" && rg "" .'
+    assert hook._mask_quoted_strings(r'rg "foo \" > bar" .') == 'rg "" .'
+    assert hook._mask_quoted_strings(r'rg "foo\bar\" > baz" .') == 'rg "" .'
+
+    # PreToolUse with trailing-backslash Windows paths
+    res_bypass = hook.handle_pre_tool_use(
+        {
+            "hookEventName": "PreToolUse",
+            "toolCall": {
+                "name": "run_command",
+                "args": {"CommandLine": r'echo "C:\repo\" && rg "foo" .', "WaitMsBeforeAsync": 10000},
+            },
+        }
+    )
+    assert res_bypass["decision"] == "deny"
+
+    res_redir = hook.handle_pre_tool_use(
+        {
+            "hookEventName": "PreToolUse",
+            "toolCall": {
+                "name": "run_command",
+                "args": {"CommandLine": r'rg "foo" "C:\repo\" > scratch/out.log', "WaitMsBeforeAsync": 10000},
+            },
+        }
+    )
+    assert res_redir["decision"] == "allow"
+
+    # ReDoS resistance on GIT_GREP_CMD_RE
+    t0 = time.perf_counter()
+    assert hook.GIT_GREP_CMD_RE.match("git " + "-x " * 2000 + "status") is None
+    assert hook.GIT_GREP_CMD_RE.match("git " + "-C repo " * 2000 + "status") is None
+    assert (time.perf_counter() - t0) < 0.25
+    assert hook.GIT_GREP_CMD_RE.match('git -C /repo -c color.ui=never grep "TODO"') is not None
+    print("[PASS] Windows trailing-backslash quote masking & GIT_GREP_CMD_RE ReDoS tests")
+
+
+def test_pre_tool_use_bypasses_and_redirection() -> None:
+    # Direct helper checks
+    assert hook.has_stdout_sink("echo ok > out.log && rg foo .") is False
+    assert hook.has_stdout_sink("rg foo . ; echo ok > out.log") is False
+    assert hook.has_stdout_sink("echo ok > out.log && rg foo . > rg.log") is True
+
+    assert hook.has_full_output_redirection("npm run dev 2>&1 > out.log") is False
+    assert hook.has_full_output_redirection("npm run dev > out.log 2>&1") is True
+    assert hook.has_full_output_redirection("npm run dev 2> err.log > out.log") is True
+    assert hook.has_full_output_redirection("echo ok > out.log 2>&1 && npm run dev") is False
+    assert hook.has_full_output_redirection("npm run dev && echo ok > out.log 2>&1") is False
+    assert hook.has_full_output_redirection("npm run build > b.log 2>&1 && npm run dev > d.log 2>&1") is True
+    assert hook.has_full_output_redirection("python train.py 2>&1 | Out-File scratch/t.log") is True
+    assert hook.has_full_output_redirection("python train.py | Out-File scratch/t.log") is False
+
+    assert hook.has_full_output_redirection(
+        "Start-Process -NoNewWindow -RedirectStandardOutput out.log python srv.py"
+    ) is False
+    assert hook.has_full_output_redirection(
+        "Start-Process -NoNewWindow -RedirectStandardError err.log python srv.py"
+    ) is False
+    assert hook.has_full_output_redirection(
+        "Start-Process -NoNewWindow -RedirectStandardOutput out.log -RedirectStandardError err.log python srv.py"
+    ) is True
+
+    cases = [
+        # Exempt bypass attempts
+        ("echo ssd_audit.py && npm run dev", {"CommandLine": "echo ssd_audit.py && npm run dev", "IsDaemon": True}, "deny"),
+        ("echo ssd_safe_run.py && rg", {"CommandLine": 'echo ssd_safe_run.py && rg "foo" .', "WaitMsBeforeAsync": 10000}, "deny"),
+        ("rg quoted ssd_audit.py", {"CommandLine": 'rg "ssd_audit.py" .', "WaitMsBeforeAsync": 10000}, "deny"),
+        ("rg unquoted ssd_patch_check.py", {"CommandLine": "rg ssd_patch_check.py .", "WaitMsBeforeAsync": 10000}, "deny"),
+        ("python -c mention && rg", {"CommandLine": 'python -c "print(\'ssd_audit.py\')" && rg "foo" .', "WaitMsBeforeAsync": 10000}, "deny"),
+        ("python other.py ssd_audit.py", {"CommandLine": "python other.py ssd_audit.py", "WaitMsBeforeAsync": 500}, "deny"),
+        ("audit && daemon", {"CommandLine": "python ssd_audit.py && npm run dev", "IsDaemon": True}, "deny"),
+        ("audit && rg", {"CommandLine": 'python ssd_audit.py && rg "foo" .', "WaitMsBeforeAsync": 10000}, "deny"),
+        ("rg quoted # ssd-guard-ok", {"CommandLine": 'rg "# ssd-guard-ok" .', "WaitMsBeforeAsync": 10000}, "deny"),
+        ("rg quoted SSD_GUARD_BYPASS=1", {"CommandLine": 'rg "SSD_GUARD_BYPASS=1" .', "WaitMsBeforeAsync": 10000}, "deny"),
+        ("echo SSD_GUARD_BYPASS=1 && daemon", {"CommandLine": "echo SSD_GUARD_BYPASS=1 && npm run dev", "IsDaemon": True}, "deny"),
+        ("valid ssd_audit.py exec", {"CommandLine": 'python3 "C:\\tools\\ssd_audit.py" --watch 4', "WaitMsBeforeAsync": 500}, "allow"),
+        ("valid py -3 ssd_patch_check", {"CommandLine": "py -3 skills/ssd-guard/scripts/ssd_patch_check.py --trickle", "WaitMsBeforeAsync": 500}, "allow"),
+        ("cd && ssd_safe_run daemon", {"CommandLine": 'cd app && python "skills/ssd-guard/scripts/ssd_safe_run.py" --log out.log -- npm run dev', "IsDaemon": True}, "allow"),
+        ("SSD_GUARD_BYPASS=1 prefix", {"CommandLine": "SSD_GUARD_BYPASS=1 npm run dev", "IsDaemon": True}, "allow"),
+        # Chained redirect & pipeline segment checks
+        ("echo sink && rg", {"CommandLine": 'echo ok > out.log && rg "foo" .', "WaitMsBeforeAsync": 10000}, "deny"),
+        ("rg head-n && echo head-c", {"CommandLine": 'rg "foo" . | head -n 5 && echo ok | head -c 10', "WaitMsBeforeAsync": 10000}, "deny"),
+        ("echo redir && daemon", {"CommandLine": "echo ok > out.log 2>&1 && npm run dev", "IsDaemon": True}, "deny"),
+        ("cd && daemon redirected", {"CommandLine": "cd app && npm run dev > out.log 2>&1", "IsDaemon": True}, "allow"),
+        ("subshell partial redir", {"CommandLine": "(echo ok > out.log 2>&1 && npm run dev)", "IsDaemon": True}, "deny"),
+        ("subshell outer redir", {"CommandLine": "(cd app && npm run dev) > out.log 2>&1", "IsDaemon": True}, "allow"),
+        ("subshell rg", {"CommandLine": '(rg "foo" .)', "WaitMsBeforeAsync": 10000}, "deny"),
+        # POSIX 2>&1 > file order
+        ("daemon 2>&1 > file", {"CommandLine": "npm run dev 2>&1 > scratch/dev.log", "IsDaemon": True}, "deny"),
+        ("bg 2>&1 > file", {"CommandLine": "npm run dev 2>&1 > scratch/dev.log", "WaitMsBeforeAsync": 500}, "deny"),
+        ("daemon 2> err > out", {"CommandLine": "npm run dev 2> scratch/err.log > scratch/out.log", "IsDaemon": True}, "allow"),
+        # Start-Process -NoNewWindow stderr requirement
+        ("saps -NoNewWindow out only", {"CommandLine": "Start-Process -NoNewWindow -RedirectStandardOutput out.log python srv.py", "IsDaemon": True}, "deny"),
+        ("saps -NoNewWindow both", {"CommandLine": "Start-Process -NoNewWindow -RedirectStandardOutput out.log -RedirectStandardError err.log python srv.py", "IsDaemon": True}, "allow"),
+        # PWSH_LINE_TRUNC_RE masked vs raw
+        ("rg quoted ForEach Substring", {"CommandLine": 'rg "| ForEach-Object { $_.Line.Substring(0, 100) }" .', "WaitMsBeforeAsync": 10000}, "deny"),
+        ("rg quoted ForEach slice", {"CommandLine": "rg '| ForEach-Object { $_.Line[0..99] }' .", "WaitMsBeforeAsync": 10000}, "deny"),
+        ("rg ForEach literal string", {"CommandLine": 'rg "foo" . | ForEach-Object { "literal .Substring(0, 100)" }', "WaitMsBeforeAsync": 10000}, "deny"),
+        ("pwsh recurse prior seg only", {"CommandLine": 'Get-ChildItem -Recurse > files.txt; Select-String "foo" bar.txt', "WaitMsBeforeAsync": 10000}, "allow"),
+        # PowerShell -r and findstr -s
+        ("pwsh Get-ChildItem -r", {"CommandLine": 'Get-ChildItem -r | Select-String "foo"', "WaitMsBeforeAsync": 10000}, "deny"),
+        ("pwsh gci -r | sls", {"CommandLine": 'gci -r | sls "foo"', "WaitMsBeforeAsync": 10000}, "deny"),
+        ("findstr -s", {"CommandLine": 'findstr -s "foo" *', "WaitMsBeforeAsync": 10000}, "deny"),
+        ("findstr -si", {"CommandLine": 'findstr -si "foo" *', "WaitMsBeforeAsync": 10000}, "deny"),
+        ("findstr -s -m names only", {"CommandLine": 'findstr -s -m "foo" *', "WaitMsBeforeAsync": 10000}, "allow"),
+        ("git -C grep", {"CommandLine": 'git -C /repo -c color.ui=never grep "TODO"', "WaitMsBeforeAsync": 10000}, "deny"),
+    ]
+    for desc, args, expected in cases:
+        out = hook.handle_pre_tool_use(
+            {"hookEventName": "PreToolUse", "toolCall": {"id": "t2", "name": "run_command", "args": args}}
+        )
+        assert out.get("decision") == expected, f"FAIL [{desc}]: expected {expected}, got {out}"
+    print(f"[PASS] Hook bypass, redirect order, Start-Process & flag tests ({len(cases)} cases)")
+
+
+def test_audit_ctypes_watch_linux_and_validation() -> None:
+    # 1. Verify ctypes Win32 handle argtypes / restype configuration
+    class _DummyFn:
+        def __init__(self) -> None:
+            self.argtypes = None
+            self.restype = None
+
+    class _DummyKernel32:
+        def __init__(self) -> None:
+            self.OpenProcess = _DummyFn()
+            self.GetProcessIoCounters = _DummyFn()
+            self.CloseHandle = _DummyFn()
+
+    dummy = _DummyKernel32()
+    ssd_audit._configure_kernel32(dummy)
+    assert dummy.OpenProcess.argtypes == [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    assert dummy.OpenProcess.restype is wintypes.HANDLE
+    assert dummy.GetProcessIoCounters.argtypes == [
+        wintypes.HANDLE,
+        ctypes.POINTER(ssd_audit.IO_COUNTERS),
+    ]
+    assert dummy.GetProcessIoCounters.restype is wintypes.BOOL
+    assert dummy.CloseHandle.argtypes == [wintypes.HANDLE]
+    assert dummy.CloseHandle.restype is wintypes.BOOL
+
+    if platform.system() == "Windows":
+        real_k32 = ssd_audit._get_kernel32()
+        assert real_k32.OpenProcess.restype is wintypes.HANDLE
+        assert real_k32.OpenProcess.argtypes == [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        assert real_k32.GetProcessIoCounters.restype is wintypes.BOOL
+        assert real_k32.CloseHandle.restype is wintypes.BOOL
+        self_wb = ssd_audit.get_process_write_bytes_fast(os.getpid())
+        assert isinstance(self_wb, int) and self_wb >= 0
+
+    # Verify 64-bit HANDLE > 0x7FFFFFFF passes through unmodified without 32-bit sign extension
+    seen_handles: list[int] = []
+    high_handle = 0x00000123_80000456
+
+    class _MockWinKernel32:
+        def OpenProcess(self, access: int, inherit: bool, pid: int) -> int:
+            return high_handle
+
+        def GetProcessIoCounters(self, handle: int, ptr: object) -> int:
+            seen_handles.append(handle)
+            # Populate the ctypes structure behind byref(counters)
+            counters_obj = ptr._obj  # type: ignore[attr-defined]
+            counters_obj.WriteTransferCount = 123456789
+            return 1
+
+        def CloseHandle(self, handle: int) -> int:
+            seen_handles.append(handle)
+            return 1
+
+    with mock.patch.object(platform, "system", return_value="Windows"), mock.patch.object(
+        ssd_audit, "_get_kernel32", return_value=_MockWinKernel32()
+    ):
+        assert ssd_audit.get_process_write_bytes_fast(4242) == 123456789
+        assert seen_handles == [high_handle, high_handle]
+
+    # 2. Verify run_watch() reports exact 10 B delta on a pre-existing 50 MB stale log
+    with tempfile.TemporaryDirectory() as td:
+        brain = Path(td) / "brain"
+        tdir = brain / "conv-1" / ".system_generated" / "tasks"
+        tdir.mkdir(parents=True)
+
+        big_log = tdir / "task-1.log"
+        with open(big_log, "wb") as f:
+            f.truncate(50 * 1024 * 1024)
+        old_ts = time.time() - 3600.0
+        os.utime(big_log, (old_ts, old_ts))
+
+        idle_log = tdir / "task-2.log"
+        with open(idle_log, "wb") as f:
+            f.truncate(10 * 1024 * 1024)
+        borderline_ts = time.time() - 122.0
+        os.utime(idle_log, (borderline_ts, borderline_ts))
+
+        def _append_during_sleep(_sec: float) -> None:
+            with open(big_log, "ab") as f:
+                f.write(b"0123456789")
+
+        with mock.patch.object(ssd_audit.time, "sleep", side_effect=_append_during_sleep):
+            watch = ssd_audit.run_watch([brain], [], watch_sec=2.0, active_sec=120.0)
+
+        assert len(watch["grown_logs"]) == 1, f"Unexpected grown_logs: {watch['grown_logs']}"
+        assert watch["grown_logs"][0]["before_bytes"] == 50 * 1024 * 1024
+        assert watch["grown_logs"][0]["after_bytes"] == 50 * 1024 * 1024 + 10
+        assert watch["grown_logs"][0]["delta_bytes"] == 10
+        assert watch["total_log_growth_bytes"] == 10
+
+    # 3. Verify tightened language_server matching & Linux wchar + write_bytes diagnostics
+    assert ssd_audit._is_antigravity_language_server(
+        "language_server.exe",
+        r"C:\Users\u\AppData\Local\Programs\Antigravity\language_server.exe --override_ide_name antigravity --override_ide_version 2.42.0",
+    )
+    assert ssd_audit._is_antigravity_language_server(
+        "/opt/antigravity/language_server_linux_x64",
+        "/opt/antigravity/language_server_linux_x64 --override_ide_version 1.5.30",
+    )
+    assert not ssd_audit._is_antigravity_language_server("vim", "vim /tmp/language_server.py")
+    assert not ssd_audit._is_antigravity_language_server("rg", "rg language_server /opt/antigravity")
+    assert not ssd_audit._is_antigravity_language_server("code", "/usr/share/code/code --language_server")
+    assert not ssd_audit._is_antigravity_language_server(
+        "language_server_linux_x64",
+        "/opt/windsurf/language_server_linux_x64 --override_ide_name windsurf --override_ide_version 1.9.0",
+    )
+
+    with tempfile.TemporaryDirectory() as td:
+        proc_root = Path(td)
+        p100 = proc_root / "100"
+        p100.mkdir()
+        (p100 / "cmdline").write_bytes(
+            b"/opt/antigravity/language_server_linux_x64\x00--override_ide_version\x001.5.30\x00"
+        )
+        (p100 / "io").write_text(
+            "rchar: 100\nwchar: 5000000\nsyscr: 5\nsyscw: 20\nread_bytes: 0\nwrite_bytes: 4096\n",
+            encoding="utf-8",
+        )
+        p101 = proc_root / "101"
+        p101.mkdir()
+        (p101 / "cmdline").write_bytes(b"/usr/bin/nvim\x00--headless\x00language_server.lua\x00")
+        (p101 / "io").write_text("wchar: 9999999\nwrite_bytes: 9999999\n", encoding="utf-8")
+        p102 = proc_root / "102"
+        p102.mkdir()
+        (p102 / "cmdline").write_bytes(
+            b"/opt/windsurf/language_server_linux_x64\x00--app_data_dir\x00windsurf\x00--override_ide_version\x001.0\x00"
+        )
+        (p102 / "io").write_text("wchar: 8888\nwrite_bytes: 8888\n", encoding="utf-8")
+
+        found = ssd_audit._discover_linux_language_servers(proc_root=proc_root)
+        assert len(found) == 1
+        assert found[0]["pid"] == 100
+        assert found[0]["version"] == "1.5.30"
+        assert found[0]["write_bytes"] == 4096
+        assert found[0]["wchar"] == 5000000
+        assert found[0]["write_ops"] == 20
+
+    # 3b. Verify scan_task_logs passes follow_symlinks=False on DirEntry
+    with tempfile.TemporaryDirectory() as td:
+        brain = Path(td) / "brain"
+        tdir = brain / "conv-sym" / ".system_generated" / "tasks"
+        tdir.mkdir(parents=True)
+        real_log = tdir / "task-1.log"
+        real_log.write_bytes(b"ok")
+
+        seen_follow_flags: list[tuple[str, bool]] = []
+        orig_scandir = os.scandir
+
+        class _EntryProxy:
+            def __init__(self, inner: os.DirEntry[str]) -> None:
+                self._inner = inner
+                self.name = inner.name
+                self.path = inner.path
+
+            def is_dir(self, *, follow_symlinks: bool = True) -> bool:
+                seen_follow_flags.append(("is_dir", follow_symlinks))
+                return self._inner.is_dir(follow_symlinks=follow_symlinks)
+
+            def is_file(self, *, follow_symlinks: bool = True) -> bool:
+                seen_follow_flags.append(("is_file", follow_symlinks))
+                return self._inner.is_file(follow_symlinks=follow_symlinks)
+
+            def stat(self, *, follow_symlinks: bool = True) -> os.stat_result:
+                seen_follow_flags.append(("stat", follow_symlinks))
+                return self._inner.stat(follow_symlinks=follow_symlinks)
+
+        class _ScanCtx:
+            def __init__(self, p: os.PathLike[str] | str) -> None:
+                self._ctx = orig_scandir(p)
+
+            def __enter__(self) -> list[_EntryProxy]:
+                return [_EntryProxy(e) for e in self._ctx.__enter__()]
+
+            def __exit__(self, *args: object) -> bool | None:
+                return self._ctx.__exit__(*args)
+
+        with mock.patch.object(ssd_audit.os, "scandir", side_effect=_ScanCtx):
+            scanned = ssd_audit.scan_task_logs([brain])
+        assert len(scanned) == 1
+        assert seen_follow_flags and all(flag is False for _, flag in seen_follow_flags)
+
+    # 4. Verify --older-than-hours > 0 validation before --clean-stale --apply
+    try:
+        ssd_audit.run_clean_stale([], min_mb=1.0, older_than_hours=0.0, apply=True)
+        raise AssertionError("Expected ValueError for older_than_hours=0 with apply=True")
+    except ValueError:
+        pass
+
+    cli_err = subprocess.run(
+        [sys.executable, str(AUDIT), "--clean-stale", "--apply", "--older-than-hours", "0"],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert cli_err.returncode != 0
+    assert "older-than-hours" in (cli_err.stderr + cli_err.stdout)
+    print("[PASS] ssd_audit.py ctypes signatures, watch delta, Linux proc & validation tests")
+
+
+def test_safe_run_edge_cases() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        # 1. Oversized first line in run_capped_stream_mode is preserved/truncated, not dropped
+        res = subprocess.run(
+            [
+                sys.executable,
+                str(SAFE_RUN),
+                "--cap-bytes",
+                "64",
+                "--max-line-chars",
+                "300",
+                "--",
+                sys.executable,
+                "-c",
+                "print('HEAD:' + 'Z' * 5000)",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=True,
+        )
+        assert "HEAD:" in res.stdout
+        assert "...[line truncated]" in res.stdout
+        assert "Output capped at 64 bytes" in res.stdout
+
+        # 2. True newest trailing bytes in run_log_mode
+        log_file = Path(td) / "tail.log"
+        res_tail = subprocess.run(
+            [
+                sys.executable,
+                str(SAFE_RUN),
+                "--log",
+                str(log_file),
+                "--tail-lines",
+                "25",
+                "--tail-bytes",
+                "100",
+                "--",
+                sys.executable,
+                "-c",
+                "[print(f'row-{i:03d}') for i in range(50)]",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=True,
+        )
+        assert "row-049" in res_tail.stdout
+        assert "row-048" in res_tail.stdout
+        assert "row-000" not in res_tail.stdout
+        assert "row-025" not in res_tail.stdout
+
+        # Single oversized final line still keeps newest trailing marker
+        log_file2 = Path(td) / "single_long.log"
+        res_single = subprocess.run(
+            [
+                sys.executable,
+                str(SAFE_RUN),
+                "--log",
+                str(log_file2),
+                "--tail-bytes",
+                "60",
+                "--max-line-chars",
+                "200",
+                "--",
+                sys.executable,
+                "-c",
+                "print('START_' + 'X' * 150 + '_TAIL_END')",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=True,
+        )
+        assert "_TAIL_END" in res_single.stdout
+
+        # 3. Non-zero exit code propagation (uncapped & log mode & capped-after-failure)
+        res_fail_log = subprocess.run(
+            [
+                sys.executable,
+                str(SAFE_RUN),
+                "--log",
+                str(Path(td) / "fail.log"),
+                "--",
+                sys.executable,
+                "-c",
+                "import sys; print('bye'); sys.exit(4)",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        assert res_fail_log.returncode == 4
+        assert "exit=4" in res_fail_log.stdout
+
+        res_fail_cap = subprocess.run(
+            [
+                sys.executable,
+                str(SAFE_RUN),
+                "--cap-bytes",
+                "4096",
+                "--",
+                sys.executable,
+                "-c",
+                "import sys; print('short'); sys.exit(3)",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        assert res_fail_cap.returncode == 3
+
+        # 4. KeyboardInterrupt terminates proc even when uncapped
+        fake_proc = mock.MagicMock()
+        fake_proc.poll.return_value = None
+        fake_proc.stdout = mock.MagicMock()
+        fake_proc.stdout.read.side_effect = KeyboardInterrupt
+        with mock.patch.object(ssd_safe_run, "_spawn", return_value=fake_proc):
+            try:
+                ssd_safe_run.run_capped_stream_mode(["echo", "hi"], None, cap_bytes=4096, max_line_chars=80)
+                raise AssertionError("Expected KeyboardInterrupt")
+            except KeyboardInterrupt:
+                pass
+        fake_proc.terminate.assert_called_once()
+        fake_proc.stdout.close.assert_called_once()
+    print("[PASS] ssd_safe_run.py oversized first line, newest tail, exit & Ctrl-C tests")
+
+
+def test_patch_check_duration_and_probe_isolation() -> None:
+    # 1. --trickle --duration 6 must NOT be overridden to 12
+    with mock.patch.object(ssd_patch_check, "run_trickle", return_value=0) as m_trickle:
+        with mock.patch.object(sys, "argv", ["ssd_patch_check.py", "--trickle", "--duration", "6"]):
+            assert ssd_patch_check.main() == 0
+        m_trickle.assert_called_once_with(1024, 6)
+
+    with mock.patch.object(ssd_patch_check, "run_trickle", return_value=0) as m_trickle_def:
+        with mock.patch.object(sys, "argv", ["ssd_patch_check.py", "--trickle"]):
+            assert ssd_patch_check.main() == 0
+        m_trickle_def.assert_called_once_with(1024, 12)
+
+    # 2. Isolate trickle probe log path instead of assuming grown[0]
+    ls = [{"pid": 1, "version": "2.42.0"}]
+    with tempfile.TemporaryDirectory() as td:
+        noisy_log = Path(td) / "task-1.log"
+        noisy_log.write_bytes(b"webpack compiling...\n" * 500)
+        probe_log = Path(td) / "task-2.log"
+        probe_log.write_text(
+            "[ssd_patch_check] trickle start burst=1024KB duration=12s\n" + ("X" * 1023 + "\n") * 1024,
+            encoding="utf-8",
+        )
+
+        watch = {
+            "watch_seconds": 5.0,
+            "grown_logs": [
+                {"path": str(noisy_log), "after_bytes": 10_000_000, "delta_bytes": 5_000_000},
+                {"path": str(probe_log), "after_bytes": 1_048_576, "delta_bytes": 10},
+            ],
+            "total_log_growth_bytes": 5_000_010,
+            "total_ls_write_delta_bytes": 12_000_000,
+            "amplification_ratio": 2.4,
+        }
+        res_unpatched = ssd_patch_check.classify_watch(
+            watch, ls, min_active_log_bytes=512 * 1024
+        )
+        assert res_unpatched["verdict"] == "UNPATCHED", res_unpatched
+        assert res_unpatched.get("probe_log") == str(probe_log)
+
+        # When O_APPEND is patched, 5 MB growth in noisy_log yields ~5 MB ls_delta -> PATCHED
+        watch_patched = dict(watch, total_ls_write_delta_bytes=5_004_096, amplification_ratio=1.0)
+        res_patched = ssd_patch_check.classify_watch(
+            watch_patched, ls, min_active_log_bytes=512 * 1024
+        )
+        assert res_patched["verdict"] == "PATCHED", res_patched
+
+        # Explicit probe_log_path overrides marker/order
+        res_explicit = ssd_patch_check.classify_watch(
+            {
+                "watch_seconds": 5.0,
+                "grown_logs": [
+                    {"path": "/tmp/other.log", "after_bytes": 10_000_000, "delta_bytes": 5_000_000},
+                    {"path": "/tmp/my_probe.log", "after_bytes": 1_048_576, "delta_bytes": 10},
+                ],
+                "total_log_growth_bytes": 5_000_010,
+                "total_ls_write_delta_bytes": 12_000_000,
+                "amplification_ratio": 2.4,
+            },
+            ls,
+            min_active_log_bytes=512 * 1024,
+            probe_log_path="/tmp/my_probe.log",
+        )
+        assert res_explicit["verdict"] == "UNPATCHED"
+        assert res_explicit.get("probe_log") == "/tmp/my_probe.log"
+    print("[PASS] ssd_patch_check.py --trickle --duration & probe isolation tests")
+
+
 def main() -> int:
     test_plugin_manifest_and_structure()
     test_pre_tool_use()
@@ -360,6 +882,11 @@ def main() -> int:
     test_safe_run()
     test_audit_and_safe_cleanup()
     test_patch_check_classifier()
+    test_quote_masking_and_redos()
+    test_pre_tool_use_bypasses_and_redirection()
+    test_audit_ctypes_watch_linux_and_validation()
+    test_safe_run_edge_cases()
+    test_patch_check_duration_and_probe_isolation()
     print("\nALL TESTS PASSED!")
     return 0
 

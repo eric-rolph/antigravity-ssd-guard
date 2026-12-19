@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import sys
 import time
@@ -29,11 +30,13 @@ if str(SCRIPT_DIR) not in sys.path:
 
 import ssd_audit  # noqa: E402
 
+TRICKLE_MARKER = "[ssd_patch_check] trickle start"
+
 
 def run_trickle(burst_kb: int, duration_sec: int) -> int:
     """Emit a small initial burst then 2 bytes/sec so LogProgress is exercised."""
     line = ("X" * 1023) + "\n"
-    sys.stdout.write(f"[ssd_patch_check] trickle start burst={burst_kb}KB duration={duration_sec}s\n")
+    sys.stdout.write(f"{TRICKLE_MARKER} burst={burst_kb}KB duration={duration_sec}s\n")
     for _ in range(max(1, burst_kb)):
         sys.stdout.write(line)
     sys.stdout.flush()
@@ -47,10 +50,66 @@ def run_trickle(burst_kb: int, duration_sec: int) -> int:
     return 0
 
 
+def _norm_path(p: str | Path) -> str:
+    return os.path.normcase(os.path.abspath(os.fspath(p)))
+
+
+def _has_trickle_marker(path_str: str | None, marker: str) -> bool:
+    if not path_str:
+        return False
+    try:
+        p = Path(path_str)
+        if not p.is_file() or p.is_symlink():
+            return False
+        with open(p, "rb") as f:
+            head = f.read(16384)
+        return marker.encode("utf-8") in head
+    except OSError:
+        return False
+
+
+def _select_probe_log(
+    grown: list[dict],
+    min_active_log_bytes: int,
+    probe_log_path: str | Path | None,
+    probe_marker: str,
+) -> dict | None:
+    if not grown:
+        return None
+    if probe_log_path is not None:
+        target = _norm_path(probe_log_path)
+        for g in grown:
+            gpath = g.get("path")
+            if gpath and _norm_path(gpath) == target:
+                return g
+        return None
+
+    marked = [g for g in grown if _has_trickle_marker(g.get("path"), probe_marker)]
+    if marked:
+        return max(marked, key=lambda g: int(g.get("after_bytes") or 0))
+
+    if len(grown) == 1:
+        return grown[0]
+
+    # If multiple logs grew without a marker (e.g. passive mode), prefer a low-delta
+    # active trickle log over a noisy bursting log before falling back to grown[0].
+    trickling = [
+        g
+        for g in grown
+        if int(g.get("after_bytes") or 0) >= min_active_log_bytes
+        and int(g.get("delta_bytes") or 0) < int(g.get("after_bytes") or 0) * 0.1
+    ]
+    if trickling:
+        return max(trickling, key=lambda g: int(g.get("after_bytes") or 0))
+    return grown[0]
+
+
 def classify_watch(
     watch: dict,
     ls_procs: list[dict],
     min_active_log_bytes: int,
+    probe_log_path: str | Path | None = None,
+    probe_marker: str = TRICKLE_MARKER,
 ) -> dict:
     versions = sorted({str(p.get("version") or "unknown") for p in ls_procs})
     ls_delta = watch.get("total_ls_write_delta_bytes")
@@ -83,20 +142,39 @@ def classify_watch(
             "watch": watch,
         }
 
-    largest_growing = grown[0]
-    log_sz = int(largest_growing["after_bytes"])
-    log_delta = int(largest_growing["delta_bytes"])
+    target_log = _select_probe_log(
+        grown,
+        min_active_log_bytes=min_active_log_bytes,
+        probe_log_path=probe_log_path,
+        probe_marker=probe_marker,
+    )
+    if target_log is None:
+        return {
+            "verdict": "NO_ACTIVE_TASK",
+            "versions": versions,
+            "reason": (
+                f"Target trickle probe log ({probe_log_path}) did not grow during the "
+                "observation window, although other task log(s) changed."
+            ),
+            "watch": watch,
+        }
+
+    log_sz = int(target_log["after_bytes"])
+    log_delta = int(target_log["delta_bytes"])
+    excess_ls_delta = max(0, int(ls_delta) - total_growth)
 
     # Expected rewrite floor if full-buffer overwrite happens ~1x/sec for dur seconds:
-    # Even conservatively (>= 40% of theoretical full rewrite per tick while log growth is tiny)
+    # Even conservatively (>= 35% of theoretical full rewrite per tick while log growth is tiny)
     expected_full_rewrite = log_sz * max(1.0, dur - 1.5)
 
     if log_sz >= min_active_log_bytes and log_delta < (log_sz * 0.1):
-        if ls_delta >= max(512 * 1024, 0.35 * expected_full_rewrite):
+        if excess_ls_delta >= max(512 * 1024, 0.35 * expected_full_rewrite) and (
+            total_growth == 0 or ls_delta > total_growth * 2
+        ):
             verdict = "UNPATCHED"
             reason = (
                 f"Full-file rewrite CONFIRMED on Antigravity {', '.join(versions)}: "
-                f"active task log ({log_sz / (1024*1024):.2f} MB) grew by only {total_growth} B "
+                f"active task log ({log_sz / (1024*1024):.2f} MB) grew by only {log_delta} B "
                 f"in {dur:.1f}s, yet language_server wrote {ls_delta / (1024*1024):.2f} MB "
                 f"(~{watch.get('amplification_ratio')}x amplification). Keep `ssd-guard` enabled!"
             )
@@ -104,7 +182,7 @@ def classify_watch(
             verdict = "PATCHED"
             reason = (
                 f"Incremental append CONFIRMED on Antigravity {', '.join(versions)}: "
-                f"active task log ({log_sz / (1024*1024):.2f} MB) grew by {total_growth} B "
+                f"active task log ({log_sz / (1024*1024):.2f} MB) grew by {log_delta} B "
                 f"in {dur:.1f}s and language_server wrote only {ls_delta / 1024:.1f} KB. "
                 "You can safely disable or uninstall `ssd-guard`."
             )
@@ -123,12 +201,15 @@ def classify_watch(
             "Use `--trickle` + `--measure` for a clean controlled test."
         )
 
-    return {
+    out = {
         "verdict": verdict,
         "versions": versions,
         "reason": reason,
         "watch": watch,
     }
+    if target_log.get("path"):
+        out["probe_log"] = target_log["path"]
+    return out
 
 
 def main() -> int:
@@ -160,8 +241,8 @@ def main() -> int:
     parser.add_argument(
         "--duration",
         type=int,
-        default=6,
-        help="Observation/trickle duration in seconds (default: 6; use 12 for --trickle).",
+        default=None,
+        help="Observation/trickle duration in seconds (default: 12 for --trickle, 6 otherwise).",
     )
     parser.add_argument(
         "--settle",
@@ -169,21 +250,37 @@ def main() -> int:
         default=2.0,
         help="Seconds to wait before measuring in --measure mode so burst finishes (default: 2.0).",
     )
+    parser.add_argument(
+        "--probe-log",
+        default=None,
+        help="Explicit task-*.log path of the running --trickle job to isolate in --measure mode.",
+    )
     parser.add_argument("--json", action="store_true", help="Emit JSON output.")
     args = parser.parse_args()
 
     if args.trickle:
-        dur = args.duration if args.duration != 6 else 12
+        dur = 12 if args.duration is None else args.duration
+        if dur <= 0:
+            parser.error("--duration must be > 0")
         return run_trickle(args.burst_kb, dur)
+
+    duration = 6 if args.duration is None else args.duration
+    if duration <= 0:
+        parser.error("--duration must be > 0")
 
     if args.measure and args.settle > 0:
         time.sleep(args.settle)
 
     roots = ssd_audit.discover_brain_roots()
     ls_procs = ssd_audit.discover_language_servers()
-    watch = ssd_audit.run_watch(roots, ls_procs, float(args.duration), 120.0)
+    watch = ssd_audit.run_watch(roots, ls_procs, float(duration), 120.0)
     min_sz = 512 * 1024 if args.measure else 256 * 1024
-    result = classify_watch(watch, ls_procs, min_active_log_bytes=min_sz)
+    result = classify_watch(
+        watch,
+        ls_procs,
+        min_active_log_bytes=min_sz,
+        probe_log_path=args.probe_log,
+    )
 
     if args.json:
         print(json.dumps(result, indent=2))

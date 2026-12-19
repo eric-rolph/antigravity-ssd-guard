@@ -14,8 +14,10 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+from ctypes import wintypes
 from datetime import datetime
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -26,11 +28,25 @@ import time
 from typing import Any
 
 TASK_LOG_RE = re.compile(r"^task-\d+\.log$")
-IDE_VER_RE = re.compile(r"--override_ide_version\s+([^\s\"']+)")
+IDE_VER_RE = re.compile(r"--override_ide_version[=\s]+([^\s\"']+)")
+LANG_SERVER_EXE_RE = re.compile(
+    r"^language_server(?:_[a-z0-9_]+)?(?:\.exe)?$", re.I
+)
+ANTIGRAVITY_MARKER_RE = re.compile(
+    r"(?:antigravity|\bagy\b|--override_ide_version\b)", re.I
+)
+IDE_NAME_FLAG_RE = re.compile(
+    r"--(?:override_ide_name|app_data_dir|ide_name)(?:=|\s+)(\"[^\"]+\"|'[^']+'|\S+)",
+    re.I,
+)
+ANTIGRAVITY_LAUNCH_FLAG_RE = re.compile(
+    r"--(?:override_ide_version|override_ide_name|app_data_dir|standalone|cloud_code_endpoint)\b",
+    re.I,
+)
 
 
 # --- Cross-platform language_server process inspection ---
-class _IO_COUNTERS(ctypes.Structure):
+class IO_COUNTERS(ctypes.Structure):
     _fields_ = [
         ("ReadOperationCount", ctypes.c_uint64),
         ("WriteOperationCount", ctypes.c_uint64),
@@ -41,20 +57,97 @@ class _IO_COUNTERS(ctypes.Structure):
     ]
 
 
+_IO_COUNTERS = IO_COUNTERS
+_KERNEL32: Any = None
+
+
+def _configure_kernel32(kernel32: Any) -> Any:
+    """Bind explicit Win32 argtypes/restype so 64-bit HANDLEs are never truncated."""
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.GetProcessIoCounters.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(IO_COUNTERS),
+    ]
+    kernel32.GetProcessIoCounters.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    return kernel32
+
+
+def _get_kernel32() -> Any:
+    global _KERNEL32
+    if _KERNEL32 is None:
+        _KERNEL32 = _configure_kernel32(ctypes.WinDLL("kernel32", use_last_error=True))
+    return _KERNEL32
+
+
+def _read_linux_proc_io(
+    pid: int, proc_root: Path = Path("/proc")
+) -> dict[str, int] | None:
+    """Parse /proc/<pid>/io counters (rchar, wchar, syscr, syscw, read_bytes, write_bytes)."""
+    try:
+        io_path = proc_root / str(int(pid)) / "io"
+        parsed: dict[str, int] = {}
+        for line in io_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            if ":" not in line:
+                continue
+            key, val = line.split(":", 1)
+            key = key.strip()
+            try:
+                parsed[key] = int(val.strip())
+            except ValueError:
+                continue
+        return parsed or None
+    except Exception:
+        return None
+
+
+def _is_antigravity_language_server(exe_name: str, cmdline: str) -> bool:
+    """Return True only if executable & args match Antigravity's language_server."""
+    exe_base = exe_name.strip().strip("\"'").replace("\\", "/").rsplit("/", 1)[-1]
+    if not LANG_SERVER_EXE_RE.match(exe_base):
+        return False
+    if not cmdline.strip():
+        # Elevated Windows process where Win32_Process.CommandLine may be blank
+        return True
+    for m in IDE_NAME_FLAG_RE.finditer(cmdline):
+        val = m.group(1).strip("\"'").lower()
+        if "antigravity" not in val and "agy" not in val:
+            return False
+    return bool(ANTIGRAVITY_MARKER_RE.search(cmdline))
+
+
+def _extract_macos_exe(cmd_str: str) -> str:
+    """Extract executable path/name from `ps -eo pid,command` without matching args."""
+    stripped = cmd_str.strip()
+    if not stripped:
+        return ""
+    tok0 = stripped.split(None, 1)[0].strip("\"'")
+    tok0_base = tok0.replace("\\", "/").rsplit("/", 1)[-1]
+    if LANG_SERVER_EXE_RE.match(tok0_base):
+        return tok0
+    # Handle install paths containing spaces only when Antigravity launch flags appear
+    if ANTIGRAVITY_LAUNCH_FLAG_RE.search(stripped):
+        before_flags = re.split(r"\s+--", stripped, maxsplit=1)[0].strip().strip("\"'")
+        return before_flags
+    return tok0
+
+
 def get_process_write_bytes_fast(pid: int) -> int | None:
     """Read cumulative write bytes for PID with near-zero overhead."""
     system = platform.system()
     if system == "Windows":
         try:
             PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32 = _get_kernel32()
             handle = kernel32.OpenProcess(
                 PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid)
             )
-            if not handle:
+            if not handle or handle == ctypes.c_void_p(-1).value:
                 return None
             try:
-                counters = _IO_COUNTERS()
+                counters = IO_COUNTERS()
                 ok = kernel32.GetProcessIoCounters(handle, ctypes.byref(counters))
                 if ok:
                     return int(counters.WriteTransferCount)
@@ -63,14 +156,59 @@ def get_process_write_bytes_fast(pid: int) -> int | None:
         except Exception:
             return None
     elif system == "Linux":
-        try:
-            io_path = Path(f"/proc/{pid}/io")
-            for line in io_path.read_text(encoding="utf-8", errors="replace").splitlines():
-                if line.startswith("write_bytes:"):
-                    return int(line.split(":", 1)[1].strip())
-        except Exception:
-            return None
+        io_stats = _read_linux_proc_io(pid)
+        if io_stats is not None and "write_bytes" in io_stats:
+            return io_stats["write_bytes"]
     return None
+
+
+def _discover_linux_language_servers(
+    proc_root: Path = Path("/proc"),
+) -> list[dict[str, Any]]:
+    procs: list[dict[str, Any]] = []
+    try:
+        with os.scandir(proc_root) as it:
+            for entry in it:
+                if not entry.name.isdigit() or not entry.is_dir(follow_symlinks=False):
+                    continue
+                pid = int(entry.name)
+                try:
+                    raw_cmd = Path(entry.path, "cmdline").read_bytes()
+                except OSError:
+                    continue
+                argv = [
+                    a.decode("utf-8", errors="replace")
+                    for a in raw_cmd.split(b"\x00")
+                    if a
+                ]
+                if not argv:
+                    continue
+                cmdline = " ".join(argv)
+                if not _is_antigravity_language_server(argv[0], cmdline):
+                    continue
+                exe_base = argv[0].replace("\\", "/").rsplit("/", 1)[-1]
+                vm = IDE_VER_RE.search(cmdline)
+                io_stats = _read_linux_proc_io(pid, proc_root=proc_root)
+                wb = io_stats.get("write_bytes", -1) if io_stats else -1
+                wc = io_stats.get("wchar", -1) if io_stats else -1
+                rb = io_stats.get("read_bytes", -1) if io_stats else -1
+                rc_char = io_stats.get("rchar", -1) if io_stats else -1
+                w_ops = io_stats.get("syscw", -1) if io_stats else -1
+                procs.append(
+                    {
+                        "pid": pid,
+                        "name": exe_base,
+                        "version": vm.group(1) if vm else "unknown",
+                        "write_bytes": wb,
+                        "wchar": wc,
+                        "read_bytes": rb,
+                        "rchar": rc_char,
+                        "write_ops": w_ops,
+                    }
+                )
+    except OSError:
+        pass
+    return procs
 
 
 def discover_language_servers() -> list[dict[str, Any]]:
@@ -99,12 +237,15 @@ def discover_language_servers() -> list[dict[str, Any]]:
                 for it in items:
                     if not isinstance(it, dict):
                         continue
+                    name = str(it.get("Name") or "")
                     cmdline = str(it.get("CommandLine") or "")
+                    if not _is_antigravity_language_server(name, cmdline):
+                        continue
                     vm = IDE_VER_RE.search(cmdline)
                     procs.append(
                         {
                             "pid": int(it.get("ProcessId") or 0),
-                            "name": str(it.get("Name") or ""),
+                            "name": name,
                             "version": vm.group(1) if vm else "unknown",
                             "write_bytes": int(it.get("WriteTransferCount") or 0),
                             "read_bytes": int(it.get("ReadTransferCount") or 0),
@@ -114,36 +255,7 @@ def discover_language_servers() -> list[dict[str, Any]]:
         except Exception:
             pass
     elif system == "Linux":
-        try:
-            for entry in os.scandir("/proc"):
-                if not entry.name.isdigit():
-                    continue
-                pid = int(entry.name)
-                try:
-                    cmdline = (
-                        Path(entry.path, "cmdline")
-                        .read_bytes()
-                        .replace(b"\x00", b" ")
-                        .decode("utf-8", errors="replace")
-                    )
-                except OSError:
-                    continue
-                if "language_server" not in cmdline:
-                    continue
-                vm = IDE_VER_RE.search(cmdline)
-                wb = get_process_write_bytes_fast(pid)
-                procs.append(
-                    {
-                        "pid": pid,
-                        "name": "language_server",
-                        "version": vm.group(1) if vm else "unknown",
-                        "write_bytes": wb if wb is not None else -1,
-                        "read_bytes": -1,
-                        "write_ops": -1,
-                    }
-                )
-        except OSError:
-            pass
+        return _discover_linux_language_servers()
     elif system == "Darwin":
         try:
             res = subprocess.run(
@@ -154,21 +266,25 @@ def discover_language_servers() -> list[dict[str, Any]]:
                 check=False,
             )
             for line in (res.stdout or "").splitlines():
-                if "language_server" not in line or "ps -eo" in line:
-                    continue
                 parts = line.strip().split(None, 1)
-                if len(parts) == 2 and parts[0].isdigit():
-                    vm = IDE_VER_RE.search(parts[1])
-                    procs.append(
-                        {
-                            "pid": int(parts[0]),
-                            "name": "language_server",
-                            "version": vm.group(1) if vm else "unknown",
-                            "write_bytes": -1,
-                            "read_bytes": -1,
-                            "write_ops": -1,
-                        }
-                    )
+                if len(parts) != 2 or not parts[0].isdigit():
+                    continue
+                cmd_str = parts[1]
+                exe_token = _extract_macos_exe(cmd_str)
+                if not _is_antigravity_language_server(exe_token, cmd_str):
+                    continue
+                exe_base = exe_token.replace("\\", "/").rsplit("/", 1)[-1]
+                vm = IDE_VER_RE.search(cmd_str)
+                procs.append(
+                    {
+                        "pid": int(parts[0]),
+                        "name": exe_base,
+                        "version": vm.group(1) if vm else "unknown",
+                        "write_bytes": -1,
+                        "read_bytes": -1,
+                        "write_ops": -1,
+                    }
+                )
         except Exception:
             pass
     return procs
@@ -192,18 +308,23 @@ def scan_task_logs(brain_roots: list[Path]) -> list[dict[str, Any]]:
         try:
             with os.scandir(brain) as it:
                 for conv in it:
-                    if not conv.is_dir():
+                    if not conv.is_dir(follow_symlinks=False):
                         continue
-                    tdir = Path(conv.path) / ".system_generated" / "tasks"
-                    if not tdir.is_dir():
+                    sys_gen = Path(conv.path) / ".system_generated"
+                    if sys_gen.is_symlink() or not sys_gen.is_dir():
+                        continue
+                    tdir = sys_gen / "tasks"
+                    if tdir.is_symlink() or not tdir.is_dir():
                         continue
                     try:
                         with os.scandir(tdir) as tit:
                             for entry in tit:
                                 if not TASK_LOG_RE.match(entry.name):
                                     continue
+                                if not entry.is_file(follow_symlinks=False):
+                                    continue
                                 try:
-                                    st = entry.stat()
+                                    st = entry.stat(follow_symlinks=False)
                                 except OSError:
                                     continue
                                 logs.append(
@@ -235,34 +356,45 @@ def run_watch(
     brain_roots: list[Path],
     ls_procs: list[dict[str, Any]],
     watch_sec: float,
-    active_sec: float,
+    active_sec: float = 120.0,
 ) -> dict[str, Any]:
     """Measure live task-log growth vs language_server write_bytes delta."""
+    _ = active_sec  # preserved for signature compatibility; snapshot covers all logs at t0
+    is_linux = platform.system() == "Linux"
     now0 = time.time()
     logs0 = scan_task_logs(brain_roots)
-    recent0 = {
-        l["path"]: l["size_bytes"]
-        for l in logs0
-        if (now0 - l["mtime"]) <= active_sec
-    }
+    sizes0 = {l["path"]: l["size_bytes"] for l in logs0}
     pids = [p["pid"] for p in ls_procs if p.get("pid", 0) > 0]
     wb0 = {pid: get_process_write_bytes_fast(pid) for pid in pids}
+    wc0 = (
+        {
+            pid: (io.get("wchar") if (io := _read_linux_proc_io(pid)) else None)
+            for pid in pids
+        }
+        if is_linux
+        else {}
+    )
 
     time.sleep(max(1.0, watch_sec))
 
     now1 = time.time()
     wb1 = {pid: get_process_write_bytes_fast(pid) for pid in pids}
+    wc1 = (
+        {
+            pid: (io.get("wchar") if (io := _read_linux_proc_io(pid)) else None)
+            for pid in pids
+        }
+        if is_linux
+        else {}
+    )
     logs1 = scan_task_logs(brain_roots)
-    recent1 = {
-        l["path"]: l["size_bytes"]
-        for l in logs1
-        if (now1 - l["mtime"]) <= (active_sec + watch_sec + 5.0)
-    }
 
     grown: list[dict[str, Any]] = []
     total_log_growth = 0
-    for path, sz1 in recent1.items():
-        sz0 = recent0.get(path, 0)
+    for l in logs1:
+        path = l["path"]
+        sz1 = l["size_bytes"]
+        sz0 = sizes0.get(path, 0)
         delta = sz1 - sz0
         if delta > 0:
             total_log_growth += delta
@@ -279,20 +411,34 @@ def run_watch(
 
     ls_deltas: list[dict[str, Any]] = []
     total_ls_delta = 0
+    total_disk_delta = 0
+    total_wchar_delta = 0
+    has_linux_wchar = False
     valid_io = False
     for pid in pids:
         b0, b1 = wb0.get(pid), wb1.get(pid)
-        if b0 is not None and b1 is not None:
+        c0, c1 = wc0.get(pid), wc1.get(pid)
+        d_wb = max(0, b1 - b0) if (b0 is not None and b1 is not None) else None
+        d_wc = max(0, c1 - c0) if (c0 is not None and c1 is not None) else None
+        if d_wb is not None or d_wc is not None:
             valid_io = True
-            d = max(0, b1 - b0)
+            d = max(d_wb or 0, d_wc or 0)
             total_ls_delta += d
-            ls_deltas.append({"pid": pid, "write_delta_bytes": d})
+            delta_entry: dict[str, Any] = {"pid": pid, "write_delta_bytes": d}
+            if d_wb is not None:
+                total_disk_delta += d_wb
+                delta_entry["write_bytes_delta"] = d_wb
+            if d_wc is not None:
+                has_linux_wchar = True
+                total_wchar_delta += d_wc
+                delta_entry["wchar_delta"] = d_wc
+            ls_deltas.append(delta_entry)
 
     amp_ratio: float | None = None
     if valid_io and total_log_growth > 0:
         amp_ratio = round(total_ls_delta / total_log_growth, 1)
 
-    return {
+    res: dict[str, Any] = {
         "watch_seconds": round(now1 - now0, 2),
         "grown_logs": grown,
         "total_log_growth_bytes": total_log_growth,
@@ -300,6 +446,10 @@ def run_watch(
         "total_ls_write_delta_bytes": total_ls_delta if valid_io else None,
         "amplification_ratio": amp_ratio,
     }
+    if has_linux_wchar:
+        res["total_ls_disk_write_delta_bytes"] = total_disk_delta
+        res["total_ls_wchar_delta_bytes"] = total_wchar_delta
+    return res
 
 
 def run_clean_stale(
@@ -308,6 +458,13 @@ def run_clean_stale(
     older_than_hours: float,
     apply: bool,
 ) -> dict[str, Any]:
+    if not (math.isfinite(min_mb) and min_mb >= 0):
+        raise ValueError("min_mb must be a finite number >= 0")
+    if not (math.isfinite(older_than_hours) and older_than_hours >= 0):
+        raise ValueError("older_than_hours must be a finite number >= 0")
+    if apply and older_than_hours <= 0:
+        raise ValueError("older_than_hours must be > 0 when apply=True")
+
     now = time.time()
     min_bytes = int(min_mb * 1024 * 1024)
     cutoff_sec = older_than_hours * 3600.0
@@ -319,6 +476,8 @@ def run_clean_stale(
         if not TASK_LOG_RE.match(p.name):
             continue
         if p.parent.name != "tasks" or p.parent.parent.name != ".system_generated":
+            continue
+        if p.is_symlink():
             continue
         if l["size_bytes"] >= min_bytes and (now - l["mtime"]) >= cutoff_sec:
             candidates.append(l)
@@ -398,6 +557,14 @@ def main() -> int:
     parser.add_argument("--json", action="store_true", help="Emit JSON output.")
     args = parser.parse_args()
 
+    if args.clean_stale:
+        if not (math.isfinite(args.min_mb) and args.min_mb >= 0):
+            parser.error("--min-mb must be >= 0")
+        if not (math.isfinite(args.older_than_hours) and args.older_than_hours >= 0):
+            parser.error("--older-than-hours must be >= 0")
+        if args.apply and args.older_than_hours <= 0:
+            parser.error("--older-than-hours must be > 0 when using --clean-stale --apply")
+
     t0 = time.perf_counter()
     roots = discover_brain_roots(args.brain_root)
     logs = scan_task_logs(roots)
@@ -460,9 +627,12 @@ def main() -> int:
     for p in ls_procs:
         wgb = f"{p['write_bytes'] / (1024**3):.2f} GB" if p["write_bytes"] >= 0 else "n/a"
         rgb = f"{p['read_bytes'] / (1024**3):.2f} GB" if p["read_bytes"] >= 0 else "n/a"
+        wc_str = ""
+        if p.get("wchar", -1) >= 0:
+            wc_str = f"  wchar={p['wchar'] / (1024**3):.2f} GB"
         print(
             f"PID={p['pid']}  version={p['version']}  "
-            f"WriteTransfer={wgb}  ReadTransfer={rgb}"
+            f"WriteTransfer={wgb}  ReadTransfer={rgb}{wc_str}"
         )
 
     print(f"\n--- Recently Modified Task Logs (last {args.active_minutes:g} min) ---")
@@ -485,8 +655,13 @@ def main() -> int:
         print(f"\n--- Live Write-Amplification Watch ({watch_res['watch_seconds']}s) ---")
         ls_d = watch_res["total_ls_write_delta_bytes"]
         ls_str = f"{ls_d / (1024 * 1024):.3f} MB" if ls_d is not None else "n/a"
+        linux_detail = ""
+        if watch_res.get("total_ls_wchar_delta_bytes") is not None:
+            wc_mb = watch_res["total_ls_wchar_delta_bytes"] / (1024 * 1024)
+            wb_mb = watch_res.get("total_ls_disk_write_delta_bytes", 0) / (1024 * 1024)
+            linux_detail = f" (wchar={wc_mb:.3f} MB, write_bytes={wb_mb:.3f} MB)"
         print(
-            f"language_server write delta: {ls_str} | "
+            f"language_server write delta: {ls_str}{linux_detail} | "
             f"total task-log growth: {watch_res['total_log_growth_bytes']} B | "
             f"amplification ratio: {watch_res['amplification_ratio']}x"
         )
