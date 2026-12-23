@@ -1,78 +1,79 @@
-> [!NOTE]
-> **Resolved Upstream by Google (Dec 14–15, 2026) — Bug Patched**
->
-> Google fixed Antigravity's `LogProgress` full-file rewrite bug (and redundant SQLite step writes) by switching background task logs to incremental append:
-> - **Antigravity Desktop App:** Fixed in **[v2.40.1](https://antigravity.google/docs/changelog#rel-hub-2.40.1)** (Dec 14, 2026) and **[v2.41.1+](https://antigravity.google/docs/changelog#rel-hub-2.41.1)** / **v2.42.0+** (Dec 15–17, 2026). *(Avoid interim v2.41.0, which briefly missed the cherry-pick before v2.41.1 restored it.)*
-> - **Antigravity CLI (`agy`):** Fixed in **v1.5.31+** (Dec 15, 2026, via `agy update`; latest releases include **v1.5.32–v1.6.1**).
->
-> **Recommended next steps:** Update Antigravity / `agy`, **fully restart** any running session (auto-updaters can swap binaries on disk while an older `language_server` process stays active in memory), verify your live install with `ssd_patch_check.py`, optionally clean up old bloated `task-*.log` files with `ssd_audit.py --clean-stale`, and then remove this workaround in one click (`agy plugin uninstall antigravity-ssd-guard`). This repository remains maintained for users on unpatched builds, live update verification, and historical log cleanup.
+# Antigravity SSD Guard
 
-<p align="center">
-  <img src="assets/social-preview.png" alt="Antigravity SSD Guard — Stop Google Antigravity LogProgress O(T^2) SSD Write Amplification" width="100%">
-</p>
+> **Google has fixed this bug. If your Antigravity is up to date, you don't need this plugin.**
+> [Check your version](#do-you-still-need-this).
 
-# Antigravity SSD Guard — Stop Google Antigravity `LogProgress` SSD Write Amplification
+Google Antigravity had a bug that rewrote a background task's whole log file every second, which could write
+terabytes to an SSD. This plugin worked around it. What is still useful is its three scripts: they
+check whether your install has the fix, find and clean up huge old logs, and keep noisy jobs out of the log.
 
 [![CI](https://github.com/eric-rolph/antigravity-ssd-guard/actions/workflows/ci.yml/badge.svg)](https://github.com/eric-rolph/antigravity-ssd-guard/actions/workflows/ci.yml)
 [![Upstream Bug: Fixed](https://img.shields.io/badge/Upstream%20Bug-Fixed%20(App%202.40.1%2B%20%7C%20CLI%201.5.31%2B)-10B981.svg)](https://antigravity.google/docs/changelog)
 [![License: MIT](https://img.shields.io/badge/License-MIT-0EA5E9.svg)](LICENSE)
-[![Platforms](https://img.shields.io/badge/Platform-macOS%20%7C%20Windows%20%7C%20Linux-0F766E.svg)](#quick-install-30-seconds)
-[![Python](https://img.shields.io/badge/Python-3.10%2B%20(Zero%20Deps)-3776AB.svg)](#standalone-cli-tools-no-plugin-required)
-[![Antigravity Plugin](https://img.shields.io/badge/Antigravity-Plugin%20%2B%20Skill%20%2B%20Hooks-10B981.svg)](#four-layers-of-protection)
+[![Platforms](https://img.shields.io/badge/Platform-macOS%20%7C%20Windows%20%7C%20Linux-0F766E.svg)](#install-the-guard-unfixed-versions-only)
+[![Python](https://img.shields.io/badge/Python-3.10%2B%20(Zero%20Deps)-3776AB.svg)](#the-three-scripts)
+[![Antigravity Plugin](https://img.shields.io/badge/Antigravity-Plugin%20%2B%20Skill%20%2B%20Hooks-10B981.svg)](#what-the-guard-does)
 
-**A drop-in Google Antigravity plugin, skill, lifecycle hook suite, live disk-write auditor, and patch verifier built as a temporary shield against Antigravity's `LogProgress` $O(T^2)$ SSD write amplification — now resolved upstream in App v2.40.1 / v2.41.1+ and CLI v1.5.31+.**
+## Do you still need this?
 
-> **Background:** As documented in [Google AI Developers Forum #208954 ("Antigravity is about to kill my SSD")](https://discuss.ai.google.dev/t/antigravity-is-about-to-kill-my-ssd/208954) and [antigravity-cli#1641](https://github.com/google-antigravity/antigravity-cli/issues/1641), earlier builds (`macOS v2.36.0–v2.37.0`, `agy CLI <= v1.5.30`, `Windows Desktop <= v2.40.0`) polled active `run_command` buffers once per second and called `LogProgress` to **overwrite the entire `.system_generated/tasks/task-*.log` file from byte 0** instead of appending — causing **10,000x–70,000x+ write amplification** (up to **~210 TB** over 46 hours on a 245 MB single-line JSON match).
->
-> **Current status:** Fixed in Antigravity Desktop **v2.40.1** / **v2.41.1+** (empirically verified on Windows **v2.42.0** at **1.1x** writes) and CLI **`agy` v1.5.31+**. Keep or run these standalone tools if you are still on an older release, want to verify your running binary is patched, or need to clean up oversized historical `task-*.log` files left behind before updating.
+| Your version | Has the fix? | What to do |
+| --- | --- | --- |
+| Desktop app **2.41.1 or newer**, or **2.40.1** | Yes | [Finish the update](#after-you-update) |
+| Desktop app **2.41.0** | No | Update. This version briefly missed the fix |
+| Desktop app **2.40.0 or older** | No | Update. If you can't, [install the guard](#install-the-guard-unfixed-versions-only) |
+| Command line (`agy`) **1.5.31 or newer** | Yes | [Finish the update](#after-you-update) |
+| Command line (`agy`) **1.5.30 or older** | No | Run `agy update`. If you can't, [install the guard](#install-the-guard-unfixed-versions-only) |
 
----
+The desktop fix came out on Dec 14, 2026 and returned in 2.41.1 on Dec 15. The command-line fix came out on
+Dec 15. See Google's [changelog](https://antigravity.google/docs/changelog).
 
-## Quick Install (Unpatched Builds Only — 30 Seconds)
+**On Windows desktop 2.42.0, check your own install.** We measured normal writes there
+([1.1x](#check-for-the-fix)), but
+[one user reported](https://github.com/google-antigravity/antigravity-cli/issues/1641#issuecomment-7917787405)
+high writes on the same version on Dec 21. A maintainer
+[asked for a separate report](https://github.com/google-antigravity/antigravity-cli/issues/1641#issuecomment-7928711483)
+about it.
 
-If you are already on **Antigravity App v2.40.1 / v2.41.1+ (`v2.42.0+`)** or **CLI `agy` v1.5.31+**, you do **not** need the full guardrail plugin unless you want strict log-size capping — use [the standalone scripts below](#standalone-cli-tools-no-plugin-required) to verify your build and clean old logs.
+## After you update
 
-For unpatched builds (or shared/enterprise environments awaiting rollout), all four layers (rules, hooks, skill, scripts) live in **one self-contained plugin**, so once updated you can **disable or uninstall the entire workaround in one click** without touching `~/.gemini/GEMINI.md` or any repo.
+1. **Fully restart Antigravity or `agy`.** The updater can replace the program on disk while the old one keeps
+   running in memory, bug included.
+2. **[Check for the fix](#check-for-the-fix).**
+3. **[Clean up old logs](#clean-up-old-logs)** if you want the disk space back.
+4. **[Remove the guard](#remove-the-guard)** if you installed it.
 
-### Option 1: Antigravity CLI (`agy`) — Recommended
+## The three scripts
 
-```bash
-agy plugin install https://github.com/eric-rolph/antigravity-ssd-guard
-```
-
-### Option 2: Antigravity App / IDE (Global Install across All Workspaces)
-
-**macOS / Linux:**
-```bash
-git clone https://github.com/eric-rolph/antigravity-ssd-guard.git ~/.gemini/config/plugins/antigravity-ssd-guard
-```
-
-**Windows (PowerShell):**
-```powershell
-git clone https://github.com/eric-rolph/antigravity-ssd-guard.git "$env:USERPROFILE\.gemini\config\plugins\antigravity-ssd-guard"
-```
-
-Reload or start your next conversation — Antigravity automatically discovers `~/.gemini/config/plugins/antigravity-ssd-guard/` across all workspaces.
-
-### Option 3: Workspace-Only Install
-
-Clone into `.agents/plugins/antigravity-ssd-guard` inside any single project repository.
-
----
-
-## Check Your Machine Right Now (Read-Only Audit)
-
-You can inspect your existing `task-*.log` files and measure live `language_server` write amplification immediately — zero third-party dependencies (Python 3.10+ stdlib only):
+They need Python 3.10 or newer and nothing else. You don't need the plugin. Get them with:
 
 ```bash
-# macOS / Linux
-python3 ~/.gemini/config/plugins/antigravity-ssd-guard/skills/ssd-guard/scripts/ssd_audit.py --watch 4
-
-# Windows (PowerShell)
-python "$env:USERPROFILE\.gemini\config\plugins\antigravity-ssd-guard\skills\ssd-guard\scripts\ssd_audit.py" --watch 4
+git clone https://github.com/eric-rolph/antigravity-ssd-guard.git
+cd antigravity-ssd-guard
 ```
 
-Example real output from an **unpatched** Antigravity **v2.40.0** session on Windows:
+On Windows, type `python` instead of `python3`. If you installed the plugin, the scripts are already in
+`~/.gemini/config/plugins/antigravity-ssd-guard/skills/ssd-guard/scripts/`.
+
+### Check for the fix
+
+While a background task is running in Antigravity, watch the real writes for 4 seconds. This only reads:
+
+```bash
+python3 skills/ssd-guard/scripts/ssd_audit.py --watch 4
+```
+
+Look at the **amplification ratio**: how much was written, compared with how much the log grew. These are
+real results from Windows:
+
+| Version | Ratio | Written for how much log |
+| --- | --- | --- |
+| 2.40.0, with the bug | **26342.8x** | 1.909 MB for 76 B |
+| 2.42.0, fixed | **1.1x** | 2.305 MB for 2252605 B |
+
+<details>
+<summary>The full output of both runs</summary>
+
+Desktop 2.40.0, with the bug:
 
 ```text
 === Antigravity SSD Guard Audit ===
@@ -87,7 +88,7 @@ language_server write delta: 1.909 MB | total task-log growth: 76 B | amplificat
   GROWING: 1.41 MB (+76 B, ~4.95 GB/hr)  ...\brain\<id>\.system_generated\tasks\task-1733.log
 ```
 
-And the same audit on a **patched** Antigravity **v2.42.0** session on Windows even while a 1.15 GB task log is actively growing:
+Desktop 2.42.0, fixed, while a 1.15 GB log was growing:
 
 ```text
 --- Running language_server Processes ---
@@ -98,157 +99,176 @@ language_server write delta: 2.305 MB | total task-log growth: 2252605 B | ampli
   GROWING: 1159.48 MB (+2252605 B, ~4076.29 GB/hr)  ...\brain\<id>\.system_generated\tasks\task-134.log
 ```
 
-*(Note that even after the `O_APPEND` fix drops write amplification from tens-of-thousands-x down to ~1.1x, noisy tasks can still accumulate large single log files linearly — `ssd_audit.py --clean-stale` and `ssd_safe_run.py` remain helpful if you want to reclaim disk space or cap run logs.)*
+</details>
 
----
-
-## Why Quadratic $O(T^2)$ Write Amplification Happens
-
-For any background task with an initial output burst $B$ bytes and steady output rate $R$ bytes/sec over duration $T$ seconds, rewriting the full `task-*.log` buffer once per second produces:
-
-$$\text{Total SSD Writes} \approx B \cdot T + \frac{1}{2} R \cdot T^2$$
-
-| Real-World Trigger | Final `task-*.log` Size | Duration | Expected (`O_APPEND`) | Actual (`LogProgress` Rewrite) |
-| :--- | ---: | ---: | ---: | ---: |
-| `grep -r ... \| head -n 60` hitting a 245 MB minified JSON line | 1.71 GB | 46.6 h | 1.71 GB | **~210 TB** |
-| Long Blender Cycles render / ML GPU training (20 KB/s stdout) | 72 MB | 1.0 h | 72 MB | **~130 GB** |
-| Dev server / file watcher emitting 1 log line/s after 5 MB warmup | 5 MB | 10.0 h | 5 MB | **~180 GB** |
-| **Same job redirected to a file (`*> run.log` or `ssd_safe_run.py`)** | **~0 KB** | **46.6 h** | **Exact output size (`O(N)`)** | **~0 B from `LogProgress`** |
-
-> **Why `head -n` and `Select-Object -First` don't save you:** Line-count limiters only count `\n` characters. A single 245 MB minified JSON/JS/bundle line passes straight through `head -n 60` intact and turns every subsequent 1-byte tick into a 245+ MB disk overwrite.
-
----
-
-## Four Layers of Protection
-
-```mermaid
-flowchart LR
-    A["Agent calls run_command"] --> B["Layer 1: Always-On Rules<br/>(rules/AGENTS.md)"]
-    B --> C["Layer 2: PreToolUse Hook<br/>(blocks unredirected daemons,<br/>bg launches & unbounded searches)"]
-    C -->|Safe O(1) stdout| D["Sequential OS Log File<br/>or Byte-Capped Output"]
-    C -->|Spills to background| E["Layer 3: PreInvocation &<br/>SessionStart Live Watchdog<br/>(alerts if task-*.log >= 2 MB)"]
-    E --> F["Layer 4: /ssd-guard Skill & CLI<br/>(ssd_audit, ssd_safe_run, ssd_patch_check)"]
-```
-
-| Layer | Component | What It Does | Overhead |
-| :--- | :--- | :--- | :--- |
-| **1. Always-On Rules** | [`rules/AGENTS.md`](rules/AGENTS.md) | Teaches every agent in every workspace to redirect verbose/background output to files (`O(N)` sequential append), cap searches by bytes & line width, and kill stale tasks. | ~35 lines in rules budget |
-| **2. Mechanical Pre-Flight Guard** | [`hooks.json`](hooks.json) + [`scripts/ssd_guard_hook.py`](scripts/ssd_guard_hook.py) | `PreToolUse` on `run_command` blocks: **(a)** unredirected `IsDaemon: true`, **(b)** unredirected intentional background launches (`WaitMsBeforeAsync <= 1000`), and **(c)** unbounded recursive searches (`rg`, `grep -r`, `git grep`, `findstr /s`, recursive `Select-String`) — returning an exact safe rewrite. | < 15 ms, **0 disk writes** |
-| **3. Live Active-Log Watchdog** | `PreInvocation` & `SessionStart` hooks | Monitors active `task-*.log` files (`>= 2 MB` and recently modified). Injects a severity-bucketed debounced alert (2 / 5 / 10 / 25 / 50 / 100+ MB) with projected GB/hr burn rate so runaway tasks are killed immediately. | < 1 ms per turn (**0 disk writes** when clean) |
-| **4. Skill & CLI Tooling** | [`skills/ssd-guard/`](skills/ssd-guard/SKILL.md) | Invoke `/ssd-guard` in chat (or run scripts directly) to audit disk impact, safely wrap commands, dry-run clean stale logs, and verify whether Google patched a newer Antigravity version. | On demand |
-
----
-
-## Standalone CLI Tools (No Plugin Required)
-
-All three scripts in [`skills/ssd-guard/scripts/`](skills/ssd-guard/scripts/) use Python 3.10+ stdlib only and work on **macOS, Windows, and Linux**:
-
-### 1. `ssd_audit.py` — Audit, Watch Live Amplification & Safely Clean Stale Logs
+For a verdict instead of a ratio:
 
 ```bash
-# Read-only inventory + 4-second live write-amplification meter
-python3 skills/ssd-guard/scripts/ssd_audit.py --watch 4
+python3 skills/ssd-guard/scripts/ssd_patch_check.py --passive --duration 5
+```
 
-# Dry-run: list inactive task-*.log files >= 5 MB and older than 24h
+| Verdict | Meaning |
+| --- | --- |
+| `PATCHED` | The log is being added to, not rewritten. You can remove the guard |
+| `UNPATCHED` | The bug is still there. Restart, update, or keep the guard |
+| `NO_ACTIVE_TASK` or `INCONCLUSIVE` | It needs one background task that is writing to a log of at least 256 KB, and no other busy tasks. Try again then |
+| `UNSUPPORTED_IO_COUNTER` | It could not read the write counters. This is always the result on macOS, and when no `language_server` process is running |
+
+**On macOS**, watch **Bytes Written** in Activity Monitor instead, or run
+`sudo fs_usage -w -f filesys language_server`.
+
+**For a controlled test,** install the plugin and ask Antigravity in chat:
+
+> *"Run a patch verification check to see if Antigravity fixed the LogProgress SSD bug"*
+
+It writes about 1 MB, then 2 bytes a second for 12 seconds, and measures the result. Even with the bug, that costs
+at most about **12 MB** of writes. The [skill](skills/ssd-guard/SKILL.md) has the same steps for doing it by hand.
+If other tasks are running, `--probe-log <path-to-task.log>` with `--measure` picks out the right log.
+
+### Clean up old logs
+
+Updating stops the rewriting, but doesn't delete the big logs left behind. List them first. This deletes nothing:
+
+```bash
 python3 skills/ssd-guard/scripts/ssd_audit.py --clean-stale --min-mb 5 --older-than-hours 24
+```
 
-# Apply cleanup (strictly deletes ONLY inactive task-<digits>.log inside .system_generated/tasks/)
-# NEVER touches conversations/*.db, state.vscdb, or transcript.jsonl
+Then add `--apply` to delete them:
+
+```bash
 python3 skills/ssd-guard/scripts/ssd_audit.py --clean-stale --min-mb 5 --older-than-hours 24 --apply
 ```
 
-### 2. `ssd_safe_run.py` — `O(1)`-Stdout Job Wrapper & Byte/Column-Capped Search Runner
+**Deleted logs do not go to the recycle bin.** The script deletes only inactive files named `task-<digits>.log`
+inside `.system_generated/tasks/`. If you clean up by hand, never delete `conversations/*.db`, `state.vscdb` or
+`transcript.jsonl`.
+
+### Run noisy jobs safely
+
+This helps on any version. The fix stops the rewriting, but a noisy task can still build up a very large log.
+
+For a long render, training run, build or server, send the output to a file:
 
 ```bash
-# Mode A: Long renders, ML training, builds, watchers, daemons
-# Streams full stdout+stderr sequentially to job.log (O(N)); keeps Antigravity task-*.log at 0 B while running,
-# then prints a bounded (<4 KB) exit summary + last 25 lines on completion.
 python3 skills/ssd-guard/scripts/ssd_safe_run.py --log scratch/train.log -- python3 train.py
+```
 
-# Mode B: Recursive searches immune to 245 MB single-line minified JSON files
-# Reads in fixed 8 KB chunks, truncates every line to 300 chars, and terminates cleanly at 64 KB total output.
+You can also redirect the output yourself: `*> run.log` in PowerShell, or `> run.log 2>&1` in bash.
+
+With the script, Antigravity's own log stays at 0 B while the job runs. At the end you get a short summary (under 4 KB) with the
+last 25 lines. The file stops at 200 MB unless you change `--max-log-mb` (0 means no limit).
+
+For a search through many files, limit the output:
+
+```bash
 python3 skills/ssd-guard/scripts/ssd_safe_run.py --cap-bytes 65536 --max-line-chars 300 -- git grep "pattern"
 ```
 
-### 3. `ssd_patch_check.py` — Verify Your Antigravity Version Is Patched
+It cuts every line to 300 characters and stops at 64 KB in total.
 
-After updating Antigravity (and restarting any already-running sessions), verify that `LogProgress` uses incremental `O_APPEND`:
+> **`head -n` and `Select-Object -First` don't protect you.** They count lines, and a single line of minified
+> JSON can be 245 MB. It passes straight through `head -n 60`.
+
+## Install the guard (unfixed versions only)
+
+**Command line (recommended):**
 
 ```bash
-# Passive check (watches any active background task; 0 bytes written by probe)
-python3 skills/ssd-guard/scripts/ssd_patch_check.py --passive --duration 5
-
-# Optional: isolate a specific background trickle log path when measuring
-python3 skills/ssd-guard/scripts/ssd_patch_check.py --measure --duration 5 --probe-log <path-to-task.log>
+agy plugin install https://github.com/eric-rolph/antigravity-ssd-guard
 ```
 
-Or ask Antigravity in chat:
-> *"Run a patch verification check to see if Antigravity fixed the LogProgress SSD bug"*
+**Desktop app or IDE, macOS and Linux:**
 
-It runs a controlled micro-probe (~1 MB burst + 2 B/s trickle for 12s — max **~12 MB** total SSD cost even if unpatched) while sampling `language_server` write bytes, outputting a clear **`UNPATCHED`** or **`PATCHED`** verdict.
+```bash
+git clone https://github.com/eric-rolph/antigravity-ssd-guard.git ~/.gemini/config/plugins/antigravity-ssd-guard
+```
 
----
+**Desktop app or IDE, Windows (PowerShell):**
 
-## One-Click Removal Once Verified Patched
+```powershell
+git clone https://github.com/eric-rolph/antigravity-ssd-guard.git "$env:USERPROFILE\.gemini\config\plugins\antigravity-ssd-guard"
+```
 
-Once you have updated to **Antigravity App v2.40.1 / v2.41.1+** or **CLI `agy` v1.5.31+** (and `ssd_patch_check.py` reports **`PATCHED`**), remove everything cleanly in one step:
+Then reload, or start a new conversation. Antigravity finds the plugin by itself, in every workspace.
 
-- **Antigravity App / IDE:** Open **Customizations → Installed → Antigravity SSD Guard** and click **Disable** or **Uninstall**.
-- **Antigravity CLI:**
-  ```bash
-  agy plugin uninstall antigravity-ssd-guard
-  ```
-- **Manual clone:** Delete `~/.gemini/config/plugins/antigravity-ssd-guard` (or `~/.gemini/config/plugins/ssd-guard`).
+This install doesn't change `~/.gemini/GEMINI.md` or any project, so it comes out cleanly.
 
----
+**One project only:** clone it into `.agents/plugins/antigravity-ssd-guard` inside that project.
 
-## FAQ & Troubleshooting
+### Remove the guard
 
-<details>
-<summary><strong>Which Antigravity versions are affected vs. fixed?</strong></summary>
+- **Command line:** run `agy plugin uninstall antigravity-ssd-guard`.
+- **App or IDE:** open **Customizations → Installed → Antigravity SSD Guard**, then press **Disable** or
+  **Uninstall**.
+- **Manual clone:** delete the folder `~/.gemini/config/plugins/antigravity-ssd-guard` (or
+  `~/.gemini/config/plugins/ssd-guard`).
 
-All three platforms (macOS, Linux, Windows) were affected through **Antigravity Desktop v2.40.0** and **`agy` CLI v1.5.30**. Google shipped incremental append (`O_APPEND`) and SQLite step-deduplication fixes in:
-- **Antigravity Desktop App:** **v2.40.1** (Dec 14, 2026) and **v2.41.1+** / **v2.42.0+** (Dec 15–17, 2026). *(Note: interim v2.41.0 briefly shipped without the cherry-pick; update to v2.41.1+.)*
-- **Antigravity CLI (`agy`):** **v1.5.31+** (Dec 15, 2026, via `agy update`).
+## What the guard does
 
-Because Antigravity rolls out updates gradually and auto-updaters can replace binaries on disk while an older `language_server` or `agy` process remains running in memory, always **fully restart** Antigravity / `agy` after updating and optionally confirm with `ssd_patch_check.py`.
-</details>
+It has four layers:
 
-<details>
-<summary><strong>How do I temporarily bypass the PreToolUse hook for a specific command?</strong></summary>
+- **Rules** tell every agent to send long output to a file, limit searches and stop old tasks. See
+  [`rules/AGENTS.md`](rules/AGENTS.md).
+- **A command check** blocks risky commands before they run, and suggests a safe version. See
+  [`hooks.json`](hooks.json) and [`scripts/ssd_guard_hook.py`](scripts/ssd_guard_hook.py).
+- **A log watchdog** warns the agent when an active log reaches 2 MB, and again as it grows, with the projected GB
+  per hour. It uses the same hooks.
+- **A skill:** type `/ssd-guard` in chat to check, clean up or run something safely. See
+  [`SKILL.md`](skills/ssd-guard/SKILL.md).
 
-Append `# ssd-guard-ok` to the command line (or set `SSD_GUARD_BYPASS=1`). Invocations of `ssd_safe_run.py`, `ssd_audit.py`, and `ssd_patch_check.py` are exempted automatically.
-</details>
+**The command check blocks** background programs and background launches (`IsDaemon: true`, or
+`WaitMsBeforeAsync <= 1000`) whose output isn't sent to a file, and recursive searches with no output limit: `rg`,
+`grep -r`, `git grep`, `findstr /s` and recursive `Select-String`.
 
-<details>
-<summary><strong>Is it safe to delete old <code>task-*.log</code> files?</strong></summary>
+**To let one command through,** add `# ssd-guard-ok` to the end of it, or set `SSD_GUARD_BYPASS=1`. The three
+scripts are always allowed.
 
-Yes for **inactive** historical logs (e.g., older than 24 hours). Never delete `conversations/*.db`, `state.vscdb`, or `transcript.jsonl`. `ssd_audit.py --clean-stale` enforces a strict filename (`^task-\d+\.log$`) and parent-directory (`.system_generated/tasks/`) allowlist and defaults to dry-run.
-</details>
+**It costs little:** under 15 ms per command and under 1 ms per turn, with no disk writes unless it has something to
+warn about. The [technical reference](skills/ssd-guard/REFERENCE.md) has the details.
 
-<details>
-<summary><strong>Why does <code>Antigravity.exe --type=renderer</code> show high WriteTransferCount on Windows?</strong></summary>
+## What the bug did
 
-Windows `Win32_Process.WriteTransferCount` includes inter-process pipe/Mojo IPC I/O in addition to physical disk writes, so Electron renderer processes naturally show large counts. Focus SSD write-amplification diagnostics on `language_server.exe` write deltas correlated with growing `task-*.log` files (which `ssd_audit.py --watch` and `ssd_patch_check.py` measure directly).
-</details>
+While a background command ran, Antigravity checked its output once a second. If there was anything new, the
+`LogProgress` function wrote the **whole** `task-*.log` file again from the start instead of adding the new part. So
+the total grew with the square of the running time:
 
-<details>
-<summary><strong>How do I run the test suite locally?</strong></summary>
+$$\text{Total SSD Writes} \approx B \cdot T + \frac{1}{2} R \cdot T^2$$
+
+`B` is the size of the first burst of output, `R` is the steady output per second, and `T` is the time in seconds.
+
+| What was running | Log size | Actually written |
+| --- | --- | --- |
+| A search that hit a 245 MB line of JSON, for 46.6 hours | 1.71 GB | **~210 TB** |
+| A Blender Cycles render or GPU training at 20 KB/s, for 1 hour | 72 MB | **~130 GB** |
+| A dev server printing 1 line a second after a 5 MB start, for 10 hours | 5 MB | **~180 GB** |
+| The first job with its output sent to a file | ~0 KB | **~0 B** from `LogProgress`, plus the output itself once |
+
+That is 10,000x–70,000x+ more than needed. macOS, Linux and Windows were affected, up to desktop 2.40.0 and `agy`
+1.5.30.
+
+**On Windows, a high write count for `Antigravity.exe --type=renderer` is normal.** Windows' `WriteTransferCount`
+includes messages between processes as well as disk writes. Look at `language_server.exe` instead, as the scripts
+do.
+
+## Run the tests
 
 ```bash
 python3 tests/test_ssd_guard.py
 ```
-Covers 12 test groups: manifest schema validation, 69 `PreToolUse` unit/bypass/redirection cases, Windows trailing-backslash quote masking & ReDoS protection, `PreInvocation` zero-write & debounce invariants, native `hooks.json` shell execution (`sh -c` / `cmd /c`), `ssd_safe_run.py` log/byte-cap/Ctrl-C edge cases, `ssd_audit.py` Win32 `ctypes` handle signatures, Linux `proc` & cleanup invariants, and `ssd_patch_check.py` `--probe-log` isolation & verdict classification.
-</details>
 
----
+12 groups of tests cover the plugin manifest, the hooks and all three scripts.
 
-## References & Credits
+## References and credits
 
-- Official Antigravity fix release notes: [Antigravity Changelog (`v2.40.1`, `v2.41.1`, `v2.42.0`)](https://antigravity.google/docs/changelog) (CLI `agy` fixed in `v1.5.31+`)
-- Upstream bug report & forensic investigation: [Google AI Developers Forum #208954 — *Antigravity is about to kill my SSD*](https://discuss.ai.google.dev/t/antigravity-is-about-to-kill-my-ssd/208954)
-- CLI bug tracker & cross-platform measurements: [google-antigravity/antigravity-cli#1641](https://github.com/google-antigravity/antigravity-cli/issues/1641)
-- Official Antigravity Plugin Documentation: [antigravity.google/docs/plugins](https://antigravity.google/docs/plugins)
+- The original report and investigation:
+  [Google AI Developers Forum #208954, *Antigravity is about to kill my SSD*](https://discuss.ai.google.dev/t/antigravity-is-about-to-kill-my-ssd/208954)
+- The bug report, with measurements from several systems:
+  [antigravity-cli#1641](https://github.com/google-antigravity/antigravity-cli/issues/1641)
+- Google's release notes: [2.40.1](https://antigravity.google/docs/changelog#rel-hub-2.40.1),
+  [2.41.1](https://antigravity.google/docs/changelog#rel-hub-2.41.1)
+- [Antigravity plugin documentation](https://antigravity.google/docs/plugins)
+
+This project's own history is in the [changelog](CHANGELOG.md).
 
 ## License
 
