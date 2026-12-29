@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "antigravity-ssd-guard",
   "displayName": "Antigravity SSD Guard",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "Patch verifier, disk-write auditor, safe log cleaner, and legacy guardrails for Google Antigravity's LogProgress SSD write-amplification bug (fixed upstream in App v2.40.1/v2.41.1+ and CLI v1.5.31+).",
   "logo": "assets/logo.svg",
   "author": {

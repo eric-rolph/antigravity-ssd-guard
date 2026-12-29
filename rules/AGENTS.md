@@ -11,7 +11,7 @@ While this plugin remains active (e.g., on older unpatched builds where backgrou
 
 2. **Cap search and dump output by bytes AND line length (never line count alone):**
    - `head -n` and `Select-Object -First` only count newlines; a single 245 MB minified JSON/JS line still passes through and inflates `task-*.log`.
-   - For `rg`, always include `--max-columns 300 --max-columns-preview --max-filesize 2M` (or use `-l`/`-c`).
+   - For `rg`, always include `--max-columns 300 --max-columns-preview` (or use `-l`/`-c`; `--max-filesize 2M` recommended for speed on large repos).
    - For `grep -r`, `git grep`, `findstr /s`, or recursive `Select-String`, either redirect output to a file, return filenames/counts only, pipe through a byte cap (`head -c 65536`), or wrap with `ssd_safe_run.py --cap-bytes 65536 --max-line-chars 300 -- <cmd>`.
 
 3. **Bound background task lifetimes:**

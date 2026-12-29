@@ -874,6 +874,106 @@ def test_patch_check_duration_and_probe_isolation() -> None:
     print("[PASS] ssd_patch_check.py --trickle --duration & probe isolation tests")
 
 
+def test_here_strings_pipeline_scoping_and_rg_max_columns() -> None:
+    cases = [
+        (
+            "pwsh single-quoted here-string with apostrophe",
+            {
+                "CommandLine": (
+                    "@'\n"
+                    "# Check user's logs\n"
+                    "msg = 'Select-String'\n"
+                    "Get-ChildItem -Recurse | Select-String 'bar'\n"
+                    "'@ | py -3.13 -"
+                ),
+                "WaitMsBeforeAsync": 10000,
+            },
+            "allow",
+        ),
+        (
+            "pwsh double-quoted here-string",
+            {
+                "CommandLine": (
+                    '@"\n'
+                    'x = "hello"\n'
+                    'Get-ChildItem -Recurse | Select-String "foo"\n'
+                    'rg -n "bar" .\n'
+                    '"@ | py -3.13 -'
+                ),
+                "WaitMsBeforeAsync": 10000,
+            },
+            "allow",
+        ),
+        (
+            "unrelated recurse in earlier semicolon statement",
+            {
+                "CommandLine": (
+                    '$nm = (Get-ChildItem "$HOME\\.espressif\\tools" -Recurse -Filter "nm.exe" | '
+                    "Select-Object -First 1).FullName; "
+                    '& $nm $elf | Select-String " [bBdD] "'
+                ),
+                "WaitMsBeforeAsync": 10000,
+            },
+            "allow",
+        ),
+        (
+            "unrelated recurse in separate line",
+            {
+                "CommandLine": (
+                    "Get-ChildItem 'src/tools' -Recurse -File -Depth 2 | Select-Object Name\n"
+                    'ffmpeg -hide_banner -encoders 2>&1 | Select-String -Pattern "h264_nvenc|aac"'
+                ),
+                "WaitMsBeforeAsync": 10000,
+            },
+            "allow",
+        ),
+        (
+            "direct multiline recursive pipe denied",
+            {
+                "CommandLine": 'Get-ChildItem -Recurse -File |\n  Select-String "pattern"',
+                "WaitMsBeforeAsync": 10000,
+            },
+            "deny",
+        ),
+        (
+            "rg positive --max-columns space",
+            {"CommandLine": 'rg -n "pitBox" src/ai.js --max-columns 200', "WaitMsBeforeAsync": 10000},
+            "allow",
+        ),
+        (
+            "rg positive --max-columns=",
+            {"CommandLine": 'rg -n "pitBox" src --max-columns=300', "WaitMsBeforeAsync": 10000},
+            "allow",
+        ),
+        (
+            "rg positive -M",
+            {"CommandLine": 'rg -n "pitBox" src -M 300', "WaitMsBeforeAsync": 10000},
+            "allow",
+        ),
+        (
+            "rg --max-columns 0 denied",
+            {"CommandLine": 'rg --max-columns 0 "pattern" src', "WaitMsBeforeAsync": 10000},
+            "deny",
+        ),
+        (
+            "rg --max-columns=0 denied",
+            {"CommandLine": 'rg --max-columns=0 "pattern" src', "WaitMsBeforeAsync": 10000},
+            "deny",
+        ),
+        (
+            "rg -M 0 denied",
+            {"CommandLine": 'rg -M 0 "pattern" src', "WaitMsBeforeAsync": 10000},
+            "deny",
+        ),
+    ]
+    for desc, args, expected in cases:
+        out = hook.handle_pre_tool_use(
+            {"hookEventName": "PreToolUse", "toolCall": {"id": "t2", "name": "run_command", "args": args}}
+        )
+        assert out.get("decision") == expected, f"FAIL [{desc}]: expected {expected}, got {out}"
+    print(f"[PASS] Here-strings, pipeline scoping & rg --max-columns tests ({len(cases)} cases)")
+
+
 def main() -> int:
     test_plugin_manifest_and_structure()
     test_pre_tool_use()
@@ -884,6 +984,7 @@ def main() -> int:
     test_patch_check_classifier()
     test_quote_masking_and_redos()
     test_pre_tool_use_bypasses_and_redirection()
+    test_here_strings_pipeline_scoping_and_rg_max_columns()
     test_audit_ctypes_watch_linux_and_validation()
     test_safe_run_edge_cases()
     test_patch_check_duration_and_probe_isolation()

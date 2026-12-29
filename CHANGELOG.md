@@ -2,6 +2,13 @@
 
 All notable changes to **Antigravity SSD Guard** are documented in this file.
 
+## [1.1.1] - 2026-12-28
+
+### Fixed
+- **`scripts/ssd_guard_hook.py`**: Masked PowerShell here-strings (`@'...'@` / `@"..."@`) across quote, segment, group, and pipeline parsing to stop embedded apostrophes/code from desyncing checks; preserved multi-line trailing `|` and backtick continuations while scoping `Get-ChildItem -Recurse` detection to the same pipeline as `Select-String`/`sls`; allowed strictly positive `rg --max-columns <N>` / `-M <N>` limits without requiring redundant `--max-filesize` (still blocking `0`).
+- **`rules/AGENTS.md`**: Aligned the `rg` guidance with the hook (`--max-columns 300 --max-columns-preview`, with `--max-filesize 2M` recommended for speed on large repos).
+- **`tests/test_ssd_guard.py`**: Added 11 regression cases covering PowerShell here-strings, cross-statement vs. multi-line pipeline `Select-String` scoping, and positive/zero `rg --max-columns` / `-M` handling.
+
 ## [1.1.0] - 2026-12-19
 
 ### Upstream Status
