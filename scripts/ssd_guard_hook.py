@@ -288,18 +288,53 @@ def _consume_quoted_literal(cmd: str, quote_idx: int) -> int:
     return n
 
 
+def _consume_here_string(cmd: str, at_idx: int) -> int | None:
+    """If cmd[at_idx:] opens a PowerShell here-string (@' or @\"), return end index."""
+    n = len(cmd)
+    if at_idx + 2 >= n or cmd[at_idx] != "@" or cmd[at_idx + 1] not in ("'", '"'):
+        return None
+    q = cmd[at_idx + 1]
+    j = at_idx + 2
+    while j < n and cmd[j] in (" ", "\t"):
+        j += 1
+    if j >= n or cmd[j] not in ("\r", "\n"):
+        return None
+    if cmd[j] == "\r" and j + 1 < n and cmd[j + 1] == "\n":
+        j += 2
+    else:
+        j += 1
+    close_seq = q + "@"
+    # In PowerShell, closing '@ / "@ must appear at column 0
+    while j < n:
+        if cmd.startswith(close_seq, j):
+            return j + 2
+        nl = cmd.find("\n", j)
+        if nl == -1:
+            return n
+        j = nl + 1
+    return n
+
+
 def _mask_quoted_strings(cmd: str) -> str:
-    """Replace content inside single/double quotes with empty quotes.
+    """Replace content inside quotes and PowerShell here-strings with placeholders.
 
     Prevents characters like `>`, `|`, `;`, or command names inside search
-    patterns or `python -c "..."` literals from fooling shell parsing, while
-    preserving quoted redirect targets (`> ""`) and unquoted operators.
+    patterns, `python -c "..."` literals, or `@'...'@` / `@"..."@` here-strings
+    from fooling shell parsing, while preserving quoted redirect targets (`> ""`)
+    and unquoted operators.
     """
     out: list[str] = []
     i = 0
     n = len(cmd)
     while i < n:
         ch = cmd[i]
+        if ch == "@":
+            hs_end = _consume_here_string(cmd, i)
+            if hs_end is not None:
+                q = cmd[i + 1]
+                out.append(f"@{q}{q}@")
+                i = hs_end
+                continue
         if ch in ('"', "'"):
             end = _consume_quoted_literal(cmd, i)
             out.append(ch)
@@ -320,6 +355,13 @@ def _depth0_view(masked_seg: str) -> str:
     depth = 0
     while i < n:
         ch = masked_seg[i]
+        if ch == "@":
+            hs_end = _consume_here_string(masked_seg, i)
+            if hs_end is not None:
+                if depth == 0:
+                    out.append(masked_seg[i:hs_end])
+                i = hs_end
+                continue
         if ch in ('"', "'"):
             end = _consume_quoted_literal(masked_seg, i)
             if depth == 0:
@@ -359,6 +401,11 @@ def _unwrap_outer_group(seg: str) -> str | None:
     depth = 0
     while i < n:
         ch = s[i]
+        if ch == "@":
+            hs_end = _consume_here_string(s, i)
+            if hs_end is not None:
+                i = hs_end
+                continue
         if ch in ('"', "'"):
             i = _consume_quoted_literal(s, i)
             continue
@@ -383,6 +430,11 @@ def _split_top_level_segments_raw(cmd: str) -> list[str]:
     depth = 0
     while i < n:
         ch = cmd[i]
+        if ch == "@":
+            hs_end = _consume_here_string(cmd, i)
+            if hs_end is not None:
+                i = hs_end
+                continue
         if ch in ('"', "'"):
             i = _consume_quoted_literal(cmd, i)
             continue
@@ -404,6 +456,11 @@ def _split_top_level_segments_raw(cmd: str) -> list[str]:
                 start = i
                 continue
             if ch in (";", "\r", "\n"):
+                if ch in ("\r", "\n"):
+                    before = cmd[start:i].rstrip(" \t")
+                    if (before.endswith("|") and not before.endswith("||")) or before.endswith("`"):
+                        i += 1
+                        continue
                 piece = cmd[start:i].strip()
                 if piece:
                     raw_segs.append(piece)
@@ -449,6 +506,11 @@ def _split_pipeline_stages(seg: str) -> list[str]:
     depth = 0
     while i < n:
         ch = seg[i]
+        if ch == "@":
+            hs_end = _consume_here_string(seg, i)
+            if hs_end is not None:
+                i = hs_end
+                continue
         if ch in ('"', "'"):
             i = _consume_quoted_literal(seg, i)
             continue
@@ -715,6 +777,13 @@ def _mask_pwsh_foreach_subexpr(raw_seg: str) -> str:
     n = len(raw_seg)
     while i < n:
         ch = raw_seg[i]
+        if ch == "@":
+            hs_end = _consume_here_string(raw_seg, i)
+            if hs_end is not None:
+                q = raw_seg[i + 1]
+                out.append(f"@{q}{q}@")
+                i = hs_end
+                continue
         if ch in ('"', "'"):
             end = _consume_quoted_literal(raw_seg, i)
             out.append(ch)
@@ -831,8 +900,8 @@ def _check_unbounded_search(cmd: str) -> str | None:
             else ""
         )
 
-        has_pwsh_recurse = bool(PWSH_RECURSE_RE.search(masked_seg))
         stages = _split_pipeline_stages(masked_seg)
+        seen_pwsh_recurse = False
 
         for raw_stage in stages:
             seg = _strip_stage_prefixes(raw_stage)
@@ -852,10 +921,12 @@ def _check_unbounded_search(cmd: str) -> str | None:
                 ):
                     continue
                 has_col = bool(
-                    re.search(r"(?:--max-columns\b|(?:^|\s)-M\s*\d+)", rest)
+                    re.search(
+                        r"(?:--max-columns(?:=|\s+)[1-9]\d*\b|(?:^|\s)-M\s*[1-9]\d*\b)",
+                        rest,
+                    )
                 )
-                has_fsize = bool(re.search(r"--max-filesize\b", rest))
-                if not (has_col and has_fsize):
+                if not has_col:
                     return (
                         "SSD-Guard blocked unbounded `rg` search to prevent Antigravity "
                         "LogProgress full-log rewrite amplification."
@@ -935,11 +1006,11 @@ def _check_unbounded_search(cmd: str) -> str | None:
                     "--max-line-chars 300 -- ...`."
                 )
 
-            # 5. PowerShell recursive Select-String / sls
+            # 5. PowerShell recursive Select-String / sls (scoped to the same pipeline)
             m = SELECT_STRING_CMD_RE.match(seg)
             if m:
                 rest = m.group(1)
-                if not (has_pwsh_recurse or re.search(r"\*\*", rest)):
+                if not (seen_pwsh_recurse or re.search(r"\*\*", rest)):
                     continue
                 if re.search(r"-Quiet\b", rest, re.I):
                     continue
@@ -950,6 +1021,9 @@ def _check_unbounded_search(cmd: str) -> str | None:
                     "with `-First 50`), select `Path` only, redirect to a file, or wrap "
                     f'with `python "{SAFE_RUN_SCRIPT}" --cap-bytes 65536 --max-line-chars 300 -- ...`.'
                 )
+
+            if PWSH_RECURSE_RE.search(seg):
+                seen_pwsh_recurse = True
 
     return None
 
