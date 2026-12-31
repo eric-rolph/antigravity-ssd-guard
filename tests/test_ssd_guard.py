@@ -911,18 +911,22 @@ def test_code_audit_python_and_multilang() -> None:
             f"Expected SSD001-SSD005, got {rules_hit}: {f_bad}"
         )
 
-        # 2. Good Python file: distinct loop files, append mode, WAL + batched executemany, RotatingFileHandler
+        # 2. Good Python file: distinct loop files (incl. 1-hop derived var & NamedTemporaryFile), append mode, WAL + batched executemany
         good_py = root / "good_service.py"
         good_py.write_text(
             "\n".join(
                 [
-                    "import logging, sqlite3",
+                    "import logging, sqlite3, tempfile",
                     "from logging.handlers import RotatingFileHandler",
                     "from pathlib import Path",
                     "RotatingFileHandler('app.log', maxBytes=1024*1024, backupCount=3)",
-                    "def run_clean(files, rows):",
+                    "def run_clean(files, rows, out_dir):",
                     "    for p in files:",
                     "        p.write_text('once')",
+                    "        derived = out_dir / f'{p}.json'",
+                    "        derived.write_text('once')",
+                    "        with tempfile.NamedTemporaryFile(mode='w') as tf:",
+                    "            tf.write('tmp')",
                     "    for line in rows:",
                     "        with open('events.jsonl', 'a') as fp:",
                     "            fp.write(str(line))",
@@ -938,6 +942,17 @@ def test_code_audit_python_and_multilang() -> None:
         )
         f_good = ssd_code_audit.audit_file(good_py)
         assert not f_good, f"Expected 0 findings on clean code, got {f_good}"
+
+        # 2b. Custom virtualenv directory (pyvenv.cfg) is skipped automatically
+        custom_venv = root / ".custom-env"
+        custom_venv.mkdir()
+        (custom_venv / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+        (custom_venv / "third_party.py").write_text(
+            "from pathlib import Path\nP = Path('x')\nwhile True:\n    P.write_text('a')\n",
+            encoding="utf-8",
+        )
+        collected = ssd_code_audit.collect_source_files([root], include_tests=False)
+        assert all(".custom-env" not in str(p) for p in collected), collected
 
         # 3. Inline suppression (# ssd-guard-ignore: SSD001)
         sup_py = root / "suppressed.py"

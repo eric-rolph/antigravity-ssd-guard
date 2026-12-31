@@ -30,6 +30,7 @@ import re
 import subprocess
 import sys
 from typing import Any
+import warnings
 
 SKIP_DIRS = frozenset(
     {
@@ -52,6 +53,8 @@ SKIP_DIRS = frozenset(
         "vendor",
         ".tox",
         "coverage",
+        "site-packages",
+        "dist-packages",
     }
 )
 
@@ -156,6 +159,8 @@ def _is_write_open_mode(call: ast.Call) -> bool:
     chain = _call_attr_chain(call)
     if not chain:
         return False
+    if chain[-1] != "open":
+        return False
     mode_arg: ast.AST | None = None
     if chain == ["open"] or (len(chain) == 2 and chain[1] == "open" and chain[0] in ("io", "builtins")):
         if len(call.args) >= 2:
@@ -258,6 +263,12 @@ class _PythonSsdVisitor(ast.NodeVisitor):
         self.loop_stack = saved
 
     def visit_Assign(self, node: ast.Assign) -> None:
+        if self._in_loop():
+            # Propagate loop-derived variable names (e.g. `target = out / f"{item}.json"`)
+            val_names = _extract_names(node.value)
+            if val_names & self._current_loop_vars():
+                for t in node.targets:
+                    self.loop_stack[-1]["loop_vars"].update(_extract_names(t))
         if isinstance(node.value, ast.Call):
             chain = _call_attr_chain(node.value)
             if chain and chain[-1] == "connect" and (
@@ -439,7 +450,9 @@ class _PythonSsdVisitor(ast.NodeVisitor):
 def audit_python_file(path: Path, source: str) -> list[dict[str, Any]]:
     lines = source.splitlines()
     try:
-        tree = ast.parse(source, filename=str(path))
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", SyntaxWarning)
+            tree = ast.parse(source, filename=str(path))
     except SyntaxError:
         return []
     visitor = _PythonSsdVisitor(path, source, lines)
@@ -671,11 +684,16 @@ def collect_source_files(
         if not t.is_dir():
             continue
         for root, dirs, filenames in os.walk(t):
+            # Skip any custom-named Python virtualenv (contains pyvenv.cfg)
+            if "pyvenv.cfg" in filenames:
+                dirs[:] = []
+                continue
             dirs[:] = [
                 d
                 for d in dirs
                 if d not in SKIP_DIRS
                 and (include_tests or d.lower() not in TEST_DIR_NAMES)
+                and not (Path(root) / d / "pyvenv.cfg").is_file()
             ]
             for fname in filenames:
                 p = Path(root) / fname
