@@ -1,71 +1,61 @@
 ---
 name: ssd-guard
 description: >-
-  Audit Antigravity task-*.log bloat, measure live LogProgress SSD write
-  amplification, run long/verbose commands and recursive searches with O(1)
-  stdout impact, safely clean stale logs, and verify whether an Antigravity
-  update has patched the full-file rewrite bug. Use when the user mentions SSD
-  wear, disk writes, bloated task logs, runaway background tasks, safe command
-  redirection, or checking if the Antigravity SSD bug is fixed.
+  Prevent and diagnose SSD write amplification across both code you build and
+  apps running on your machine: static code audit for unbatched SQLite commits
+  and loop file overwrites (SSD001-SSD005), runtime I/O benchmark with CI write
+  budgets, system-wide host scanner for thrashers like Intel CIP (esrv_svc.exe),
+  plus Antigravity task-*.log auditing, O(1)-stdout wrapping, and patch checks.
+  Use when the user mentions SSD wear, disk writes, write amplification, SQLite
+  WAL/batching, Intel CIP/esrv_svc, bloated task logs, or profiling disk I/O.
 ---
 
 # Antigravity SSD Guard
 
-> **Upstream Status (Fixed Dec 14–15, 2026):** Google patched the `LogProgress` full-file rewrite bug in **Antigravity Desktop App v2.40.1** and **v2.41.1+ / v2.42.0+** (skip interim v2.41.0) and **Antigravity CLI (`agy`) v1.5.31+**. Always restart running sessions after an auto-update so no stale `language_server` stays in memory.
+Protects NVMe/SSD lifespan across three pillars: **(1) coding-time static linting** (`SSD001–SSD005`), **(2) runtime app I/O benchmarking**, and **(3) system-wide & Antigravity host diagnostics**.
 
-Mitigates Antigravity's `LogProgress` full-buffer task-log rewrite bug on unpatched builds, verifies whether a running Antigravity instance is patched (`PATCHED` vs `UNPATCHED`), and safely audits/cleans historical oversized `task-*.log` files.
-
-Scripts live in `./scripts/` (`~/.gemini/config/plugins/antigravity-ssd-guard/skills/ssd-guard/scripts/`).
+Scripts live in `./scripts/` (`~/.gemini/config/plugins/antigravity-ssd-guard/skills/ssd-guard/scripts/`). *(On Windows, substitute `python` for `python3`.)*
 
 ## Quick Start
 
 ```bash
-# 1. Read-only audit + 4s live write-amplification check
+# 1. Static code audit (Python AST + JS/TS/Go/Rust) for loop overwrites & unbatched SQLite
+python3 ~/.gemini/config/plugins/antigravity-ssd-guard/skills/ssd-guard/scripts/ssd_code_audit.py .
+
+# 2. Runtime I/O benchmark & CI write-budget gate for any app/daemon
+python3 ~/.gemini/config/plugins/antigravity-ssd-guard/skills/ssd-guard/scripts/ssd_io_bench.py --duration 15 --watch-dir ./data --max-gb-per-day 1.0 -- python3 app.py
+
+# 3. System-wide read-only scan for background SSD thrashers (Intel CIP esrv_svc, SearchIndexer, etc.)
+python3 ~/.gemini/config/plugins/antigravity-ssd-guard/skills/ssd-guard/scripts/ssd_system_scan.py --watch 5
+
+# 4. Antigravity task-log audit + live amplification check
 python3 ~/.gemini/config/plugins/antigravity-ssd-guard/skills/ssd-guard/scripts/ssd_audit.py --watch 4
-
-# 2. Wrap a long-running/verbose job (renders, ML training, builds, daemons) -> 0 B/s task log
-python3 ~/.gemini/config/plugins/antigravity-ssd-guard/skills/ssd-guard/scripts/ssd_safe_run.py --log scratch/job.log -- python3 train.py
-
-# 3. Run a recursive search with strict byte + line-width caps (immune to 245 MB JSON lines)
-python3 ~/.gemini/config/plugins/antigravity-ssd-guard/skills/ssd-guard/scripts/ssd_safe_run.py --cap-bytes 65536 --max-line-chars 300 -- git grep "pattern"
 ```
-
-*(On Windows, substitute `python` for `python3`.)*
 
 ## Workflows
 
-### 1. Audit Disk Impact & Active Runaway Tasks
-1. Run [ssd_audit.py](./scripts/ssd_audit.py) with `--watch 4` (read-only).
-2. Check **Recently Modified Task Logs** and **Live Write-Amplification Watch**:
-   - Any active log >= 2 MB is rewriting >= ~7 GB/hr if trickling every second.
-   - If the runaway task belongs to the current conversation, kill it immediately via `manage_task(kill)`.
-   - If it belongs to another conversation, report its path, size, and burn rate so the user can cancel that task or restart Antigravity.
+### 1. Audit Code for Accidental Write-Amplification Bugs
+- Run [ssd_code_audit.py](./scripts/ssd_code_audit.py) across a repo, specific file, or `--diff` / `--staged` changes.
+- Catches `SSD001` (full-file overwrite in loop/timer), `SSD002` (unbatched SQLite `commit()` in loop — Intel CIP pattern), `SSD003` (persistent SQLite missing `WAL` or `VACUUM` in loop), `SSD004` (`fsync` in loop), and `SSD005` (unrotated daemon `FileHandler`).
+- Pass `--fail-on high` in CI; suppress intentional lines with `# ssd-guard-ignore` / `// ssd-guard-ignore`.
 
-### 2. Run Long or Verbose Commands Safely
-- **Long/streaming jobs & daemons**: Redirect both stdout and stderr to a file (`*> scratch/run.log` in pwsh; `> scratch/run.log 2>&1` in bash) or wrap with [ssd_safe_run.py](./scripts/ssd_safe_run.py). Inspect progress via bounded `read_file` ranges.
-- **Recursive searches**: Never rely on `head -n` or `Select-Object -First` alone (one minified line can be 250+ MB). Use `rg --max-columns 300 --max-columns-preview --max-filesize 2M`, return filenames only (`-l`), or wrap with `ssd_safe_run.py --cap-bytes 65536 --max-line-chars 300 -- <cmd>`.
+### 2. Profile an App or Daemon Before Shipping
+- Run [ssd_io_bench.py](./scripts/ssd_io_bench.py) with `--watch-dir <data_dir>` and optional `--duration N` for daemons.
+- Measures process write bytes, write-op count, avg KB/op (flags `<= 8 KB/op` small-block thrashing), write-amplification ratio, hot-file `mtime` churn, and projected GB/day.
+- Gate CI regressions with `--max-gb-per-day`, `--max-write-mb`, `--max-amp`, or `--fail-on-small-block-thrash`.
 
-### 3. Safely Clean Stale Oversized Task Logs
-1. Dry-run first (lists inactive `task-*.log` files >= 5 MB and older than 24h):
-   ```bash
-   python3 ~/.gemini/config/plugins/antigravity-ssd-guard/skills/ssd-guard/scripts/ssd_audit.py --clean-stale --min-mb 5 --older-than-hours 24
-   ```
-2. After user confirmation, pass `--apply` to delete only those inactive `task-*.log` files.
-3. **Never** delete `conversations/*.db`, `state.vscdb`, or `transcript.jsonl`.
+### 3. Scan the Host for Third-Party SSD Thrashers
+- Run [ssd_system_scan.py](./scripts/ssd_system_scan.py) with `--watch 5` (and optional `--watch-dir <path>`).
+- Flags known offenders (Intel Computing Improvement Program `esrv_svc.exe` / `ESRV_SVC_QUEENCREEK`, unpatched Antigravity `language_server`, heavy Windows SearchIndexer churn) and ranks live writers while distinguishing Windows IPC-heavy Chromium/Electron apps.
 
-### 4. Verify If an Antigravity Update Patched the Bug
-1. Ensure Antigravity App is **v2.40.1** or **v2.41.1+** (skip `v2.41.0`) or `agy` CLI is **v1.5.31+**, and **fully restart** any running session after updating.
-2. Run passive observation via [ssd_patch_check.py](./scripts/ssd_patch_check.py):
-   ```bash
-   python3 ~/.gemini/config/plugins/antigravity-ssd-guard/skills/ssd-guard/scripts/ssd_patch_check.py --passive --duration 5
-   ```
-3. For a clean controlled test (~12 MB max SSD cost if unpatched):
-   - Launch `--trickle` in background (`WaitMsBeforeAsync: 500`, add `# ssd-guard-ok`):
-     `python3 ~/.gemini/config/plugins/antigravity-ssd-guard/skills/ssd-guard/scripts/ssd_patch_check.py --trickle --duration 12 # ssd-guard-ok`
-   - Immediately run `--measure` synchronously (`WaitMsBeforeAsync: 10000`, optionally passing `--probe-log <path>` to isolate a specific task log):
-     `python3 ~/.gemini/config/plugins/antigravity-ssd-guard/skills/ssd-guard/scripts/ssd_patch_check.py --measure --duration 5`
-4. If the verdict is **`PATCHED`**, give the user `[Antigravity SSD Guard](customization://antigravity-ssd-guard)` (or `agy plugin uninstall antigravity-ssd-guard`) so they can disable or uninstall the entire workaround in one click.
+### 4. Wrap Verbose Commands & Clean Stale Antigravity Logs
+- Wrap noisy jobs or recursive searches via [ssd_safe_run.py](./scripts/ssd_safe_run.py) (`--log scratch/job.log` or `--cap-bytes 65536 --max-line-chars 300`).
+- Dry-run clean inactive `task-*.log` files via [ssd_audit.py](./scripts/ssd_audit.py) `--clean-stale --min-mb 5 --older-than-hours 24` (add `--apply` after confirmation; never delete `conversations/*.db`, `state.vscdb`, or `transcript.jsonl`).
+
+### 5. Verify Antigravity `LogProgress` Patch Status
+- Google fixed `LogProgress` in Desktop App **v2.40.1 / v2.41.1+** and CLI **`agy` v1.5.31+**.
+- Verify a live session with [ssd_patch_check.py](./scripts/ssd_patch_check.py) (`--passive --duration 5` or controlled `--trickle` + `--measure`).
 
 ## Reference
 
-For write-amplification math, hook behavior, escape hatches, and platform notes (Windows/macOS/Linux), see [REFERENCE.md](./REFERENCE.md).
+See [REFERENCE.md](./REFERENCE.md) for rule definitions (`SSD001–SSD005`), write-amplification math, Intel CIP vs Antigravity anatomy, hook architecture, and OS counter notes.

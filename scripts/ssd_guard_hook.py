@@ -46,7 +46,14 @@ SIZE_BUCKETS_MB = (2, 5, 10, 25, 50, 100, 250, 500, 1024)
 
 # Explicit escape hatch / own tooling exemptions
 GUARD_SCRIPT_NAMES = frozenset(
-    {"ssd_safe_run.py", "ssd_audit.py", "ssd_patch_check.py"}
+    {
+        "ssd_safe_run.py",
+        "ssd_audit.py",
+        "ssd_patch_check.py",
+        "ssd_code_audit.py",
+        "ssd_io_bench.py",
+        "ssd_system_scan.py",
+    }
 )
 COMMENT_ESCAPE_RE = re.compile(r"(?:^|\s)#\s*ssd-guard-ok\b", re.I)
 ENV_BYPASS_ASSIGN_RE = re.compile(

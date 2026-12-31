@@ -1,24 +1,17 @@
-# SSD Write-Amplification Guard (Legacy Workaround — Fixed Upstream)
+# SSD Write-Amplification Guard (Coding & Host Rules)
 
-> **Upstream Fix Note:** Google patched Antigravity's `LogProgress` full-buffer rewrite bug in **App v2.40.1 / v2.41.1+** (skip interim v2.41.0) and **CLI `agy` v1.5.31+**. If the user's running build is verified `PATCHED` via `ssd_patch_check.py`, remind them they can cleanly uninstall `antigravity-ssd-guard`.
+SSD write amplification happens in two recurring ways across developer tools and background apps: **(1) full-file overwrites on growing logs/state** (the Antigravity `LogProgress` bug, fixed upstream in App v2.40.1/v2.41.1+ and CLI v1.5.31+) and **(2) high-frequency unbatched tiny SQLite/file commits** (the Intel CIP `esrv_svc.exe` 4 KB page-thrashing pattern).
 
-While this plugin remains active (e.g., on older unpatched builds where background `run_command` output still triggers $O(T^2)$ `task-*.log` rewrites, or before verification), follow these rules on every `run_command` call:
+Follow these rules whenever writing persistent code or running long-lived commands:
 
-1. **Keep background task stdout near 0 bytes (`O(1)`):**
-   - For any daemon (`IsDaemon: true`), long-running command (renders, ML/GPU training, Colab jobs, builds, watchers, test suites), or intentionally backgrounded task (`WaitMsBeforeAsync <= 1000`), **never stream verbose output to stdout/stderr**.
-   - Redirect both stdout and stderr directly to a log file (`*> path/to/run.log` in PowerShell, `> path/to/run.log 2>&1` in bash) OR wrap the command with `ssd_safe_run.py` (`~/.gemini/config/plugins/antigravity-ssd-guard/skills/ssd-guard/scripts/ssd_safe_run.py`). OS file writes append sequentially (`O(N)`), keeping Antigravity's `task-*.log` near 0 bytes.
-   - Inspect redirected logs with bounded `read_file` ranges or short byte-capped tail commands — never `cat` an unbounded log back into stdout.
+## 1. SSD-Safe Persistence Rules (Code You Write)
+- **Batch SQLite & local DB writes:** Never `commit()` or open a new transaction per event inside loops, callbacks, or high-frequency timers. Buffer rows in memory and flush in batches (`executemany` / explicit transaction) every 30–60s or 500+ rows.
+- **Enable SQLite WAL mode for local telemetry/state DBs:** Configure `PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;` to avoid rollback-journal double-writes. Never run `VACUUM` inside recurring loops.
+- **Use append-only logs & debounced snapshots:** Never call `write_text`, `json.dump(..., "w")`, `fs.writeFileSync`, `os.WriteFile`, or `fs::write` on a growing file inside a loop/timer. Append incrementally (`O_APPEND` / JSONL) with rotation (`RotatingFileHandler`), or debounce snapshots only when state changes.
+- **Avoid per-event `fsync` & noisy polling access logs:** Do not call `os.fsync()` / `sync_all()` per iteration in hot loops, and suppress/throttle HTTP access logging on high-frequency local polling routes (e.g., `/health`, `/api/now-playing`).
+- **Audit & benchmark before shipping:** Run `ssd_code_audit.py` on persistence/daemon code and `ssd_io_bench.py` on long-running services to catch write-amplification regressions early.
 
-2. **Cap search and dump output by bytes AND line length (never line count alone):**
-   - `head -n` and `Select-Object -First` only count newlines; a single 245 MB minified JSON/JS line still passes through and inflates `task-*.log`.
-   - For `rg`, always include `--max-columns 300 --max-columns-preview --max-filesize 2M` (or use `-l`/`-c`).
-   - For `grep -r`, `git grep`, `findstr /s`, or recursive `Select-String`, either redirect output to a file, return filenames/counts only, pipe through a byte cap (`head -c 65536`), or wrap with `ssd_safe_run.py --cap-bytes 65536 --max-line-chars 300 -- <cmd>`.
-
-3. **Bound background task lifetimes:**
-   - Always set `NotificationTimeoutSeconds` on finite background commands.
-   - Kill completed, hung, or unexpectedly bloated background tasks immediately via `manage_task(kill)`.
-   - Never leave recursive searches or noisy watchers running unattended overnight.
-
-4. **Safe diagnostics & cleanup:**
-   - Use the `ssd-guard` skill (`ssd_audit.py`, `ssd_patch_check.py`) to audit active task logs, clean stale bloated logs, or verify whether the running Antigravity release is patched.
-   - Never delete `conversations/*.db`, `state.vscdb`, or `transcript.jsonl`.
+## 2. Runtime Command & Host Hygiene
+- **Keep background `run_command` stdout bounded (`O(1)`):** For daemons (`IsDaemon: true`), renders, ML training, builds, watchers, or intentionally backgrounded jobs (`WaitMsBeforeAsync <= 1000`), redirect stdout+stderr to a file (`*> path/to/run.log` in PowerShell, `> path/to/run.log 2>&1` in bash) or wrap with `ssd_safe_run.py`. Inspect logs with bounded `read_file` ranges.
+- **Cap search output by bytes AND line length:** `head -n` / `Select-Object -First` lets 245 MB minified JSON lines pass through. Use `rg --max-columns 300 --max-columns-preview --max-filesize 2M` (or `-l`/`-c`), or wrap recursive `grep`/`git grep`/`findstr`/`Select-String` with `ssd_safe_run.py --cap-bytes 65536 --max-line-chars 300 -- <cmd>`.
+- **Bound task lifetimes & clean safely:** Set `NotificationTimeoutSeconds` on finite background tasks, kill runaway tasks via `manage_task(kill)`, and use `ssd_system_scan.py` / `ssd_audit.py` / `ssd_patch_check.py` (never delete `conversations/*.db`, `state.vscdb`, or `transcript.jsonl`).

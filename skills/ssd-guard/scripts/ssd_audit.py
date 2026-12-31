@@ -134,8 +134,10 @@ def _extract_macos_exe(cmd_str: str) -> str:
     return tok0
 
 
-def get_process_write_bytes_fast(pid: int) -> int | None:
-    """Read cumulative write bytes for PID with near-zero overhead."""
+def get_process_io_counters_fast(
+    pid: int, proc_root: Path = Path("/proc")
+) -> dict[str, int] | None:
+    """Read cumulative process I/O counters (write/read bytes & ops) with minimal overhead."""
     system = platform.system()
     if system == "Windows":
         try:
@@ -150,16 +152,38 @@ def get_process_write_bytes_fast(pid: int) -> int | None:
                 counters = IO_COUNTERS()
                 ok = kernel32.GetProcessIoCounters(handle, ctypes.byref(counters))
                 if ok:
-                    return int(counters.WriteTransferCount)
+                    return {
+                        "write_bytes": int(counters.WriteTransferCount),
+                        "read_bytes": int(counters.ReadTransferCount),
+                        "write_ops": int(counters.WriteOperationCount),
+                        "read_ops": int(counters.ReadOperationCount),
+                        "other_bytes": int(counters.OtherTransferCount),
+                        "other_ops": int(counters.OtherOperationCount),
+                    }
             finally:
                 kernel32.CloseHandle(handle)
         except Exception:
             return None
     elif system == "Linux":
-        io_stats = _read_linux_proc_io(pid)
-        if io_stats is not None and "write_bytes" in io_stats:
-            return io_stats["write_bytes"]
+        io_stats = _read_linux_proc_io(pid, proc_root=proc_root)
+        if io_stats is not None:
+            return {
+                "write_bytes": io_stats.get("write_bytes", 0),
+                "read_bytes": io_stats.get("read_bytes", 0),
+                "write_ops": io_stats.get("syscw", 0),
+                "read_ops": io_stats.get("syscr", 0),
+                "wchar": io_stats.get("wchar", 0),
+                "rchar": io_stats.get("rchar", 0),
+            }
     return None
+
+
+def get_process_write_bytes_fast(pid: int) -> int | None:
+    """Read cumulative write bytes for PID with near-zero overhead."""
+    counters = get_process_io_counters_fast(pid)
+    if counters is None or "write_bytes" not in counters:
+        return None
+    return counters["write_bytes"]
 
 
 def _discover_linux_language_servers(

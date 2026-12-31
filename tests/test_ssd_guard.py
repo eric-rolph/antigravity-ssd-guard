@@ -29,6 +29,9 @@ import ssd_guard_hook as hook  # noqa: E402
 import ssd_audit  # noqa: E402
 import ssd_patch_check  # noqa: E402
 import ssd_safe_run  # noqa: E402
+import ssd_code_audit  # noqa: E402
+import ssd_io_bench  # noqa: E402
+import ssd_system_scan  # noqa: E402
 
 
 ALLOWED_PLUGIN_KEYS = {
@@ -874,6 +877,273 @@ def test_patch_check_duration_and_probe_isolation() -> None:
     print("[PASS] ssd_patch_check.py --trickle --duration & probe isolation tests")
 
 
+def test_code_audit_python_and_multilang() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+
+        # 1. Bad Python file hitting SSD001..SSD005
+        bad_py = root / "bad_service.py"
+        bad_py.write_text(
+            "\n".join(
+                [
+                    "import logging, os, sqlite3",
+                    "from pathlib import Path",
+                    "STATE = Path('state.json')",
+                    "logging.FileHandler('app.log')",
+                    "def run_daemon(rows, fd):",
+                    "    conn = sqlite3.connect('telemetry.db')",
+                    "    cur = conn.cursor()",
+                    "    for r in rows:",
+                    "        STATE.write_text(str(r))",
+                    "        cur.execute('INSERT INTO ev VALUES (?)', (r,))",
+                    "        conn.commit()",
+                    "        os.fsync(fd)",
+                    "    while True:",
+                    "        cur.execute('VACUUM')",
+                    "        break",
+                ]
+            ),
+            encoding="utf-8",
+        )
+        f_bad = ssd_code_audit.audit_file(bad_py)
+        rules_hit = {f["rule"] for f in f_bad}
+        assert {"SSD001", "SSD002", "SSD003", "SSD004", "SSD005"}.issubset(rules_hit), (
+            f"Expected SSD001-SSD005, got {rules_hit}: {f_bad}"
+        )
+
+        # 2. Good Python file: distinct loop files, append mode, WAL + batched executemany, RotatingFileHandler
+        good_py = root / "good_service.py"
+        good_py.write_text(
+            "\n".join(
+                [
+                    "import logging, sqlite3",
+                    "from logging.handlers import RotatingFileHandler",
+                    "from pathlib import Path",
+                    "RotatingFileHandler('app.log', maxBytes=1024*1024, backupCount=3)",
+                    "def run_clean(files, rows):",
+                    "    for p in files:",
+                    "        p.write_text('once')",
+                    "    for line in rows:",
+                    "        with open('events.jsonl', 'a') as fp:",
+                    "            fp.write(str(line))",
+                    "    conn = sqlite3.connect('telemetry.db')",
+                    "    conn.execute('PRAGMA journal_mode=WAL')",
+                    "    conn.executemany('INSERT INTO ev VALUES (?)', [(r,) for r in rows])",
+                    "    conn.commit()",
+                    "    mem = sqlite3.connect(':memory:')",
+                    "    mem.execute('INSERT INTO t VALUES (1)')",
+                ]
+            ),
+            encoding="utf-8",
+        )
+        f_good = ssd_code_audit.audit_file(good_py)
+        assert not f_good, f"Expected 0 findings on clean code, got {f_good}"
+
+        # 3. Inline suppression (# ssd-guard-ignore: SSD001)
+        sup_py = root / "suppressed.py"
+        sup_py.write_text(
+            "from pathlib import Path\n"
+            "P = Path('x.txt')\n"
+            "for i in range(3):\n"
+            "    P.write_text(str(i))  # ssd-guard-ignore: SSD001\n",
+            encoding="utf-8",
+        )
+        assert not ssd_code_audit.audit_file(sup_py)
+
+        # 4. Autocommit + `with conn:` inside loop
+        auto_py = root / "autocommit.py"
+        auto_py.write_text(
+            "import sqlite3\n"
+            "conn = sqlite3.connect('a.db', isolation_level=None)\n"
+            "conn.execute('PRAGMA journal_mode=WAL')\n"
+            "for x in [1, 2]:\n"
+            "    conn.execute('INSERT INTO t VALUES (?)', (x,))\n"
+            "    with conn:\n"
+            "        pass\n",
+            encoding="utf-8",
+        )
+        f_auto = ssd_code_audit.audit_file(auto_py)
+        assert sum(1 for f in f_auto if f["rule"] == "SSD002") >= 2, f_auto
+
+        # 5. JS / Go / Rust structural checks
+        bad_ts = root / "worker.ts"
+        bad_ts.write_text(
+            "const db = new Database('metrics.db');\n"
+            "setInterval(() => {\n"
+            "  fs.writeFileSync('state.json', '{}');\n"
+            "  db.prepare('INSERT INTO m VALUES (1)').run();\n"
+            "  fs.fsyncSync(1);\n"
+            "}, 1000);\n",
+            encoding="utf-8",
+        )
+        ts_rules = {f["rule"] for f in ssd_code_audit.audit_file(bad_ts)}
+        assert {"SSD001", "SSD002", "SSD003", "SSD004"}.issubset(ts_rules), ts_rules
+
+        bad_go = root / "daemon.go"
+        bad_go.write_text(
+            "package main\nfunc loop(f *os.File) {\n  for i := 0; i < 10; i++ {\n"
+            "    os.WriteFile(\"s.json\", nil, 0644)\n    f.Sync()\n  }\n}\n",
+            encoding="utf-8",
+        )
+        go_rules = {f["rule"] for f in ssd_code_audit.audit_file(bad_go)}
+        assert {"SSD001", "SSD004"}.issubset(go_rules), go_rules
+
+        bad_rs = root / "daemon.rs"
+        bad_rs.write_text(
+            "fn run(f: &std::fs::File) {\n  loop {\n    std::fs::write(\"s.json\", \"x\").unwrap();\n"
+            "    f.sync_all().unwrap();\n  }\n}\n",
+            encoding="utf-8",
+        )
+        rs_rules = {f["rule"] for f in ssd_code_audit.audit_file(bad_rs)}
+        assert {"SSD001", "SSD004"}.issubset(rs_rules), rs_rules
+
+    # 6. Dogfood: this repo itself must have 0 HIGH findings
+    own_files = ssd_code_audit.collect_source_files([PLUGIN_ROOT], include_tests=False)
+    own_high = [
+        f
+        for fp in own_files
+        for f in ssd_code_audit.audit_file(fp)
+        if f["severity"] == "high"
+    ]
+    assert not own_high, f"Dogfood code audit found HIGH issues in repo: {own_high}"
+    print("[PASS] ssd_code_audit.py Python AST, multi-lang, suppression & dogfood tests")
+
+
+def test_io_bench_profiler_and_gates() -> None:
+    # 1. Pure budget evaluation tests
+    sample = {
+        "projected_gb_per_day": 12.5,
+        "write_mb": 4.2,
+        "amplification_ratio": 85.0,
+        "small_block_thrash_detected": True,
+        "write_ops": 500,
+        "avg_kb_per_op": 4.0,
+        "write_ops_per_sec": 50.0,
+    }
+    viols = ssd_io_bench.evaluate_budget(
+        sample,
+        max_gb_per_day=1.0,
+        max_write_mb=2.0,
+        max_amp=10.0,
+        fail_on_small_block=True,
+    )
+    assert len(viols) == 4, viols
+    assert not ssd_io_bench.evaluate_budget(sample, max_gb_per_day=20.0, max_write_mb=10.0, max_amp=100.0)
+
+    # 2. Live child profiling test (in-place file rewrite churn in watch_dir)
+    with tempfile.TemporaryDirectory() as td:
+        wdir = Path(td)
+        target = wdir / "state.bin"
+        target.write_bytes(b"A" * 16384)
+        churn_code = (
+            "import time\n"
+            "from pathlib import Path\n"
+            f"p = Path({str(target)!r})\n"
+            "for i in range(6):\n"
+            "    p.write_bytes(b'B' * 16384)\n"
+            "    time.sleep(0.18)\n"
+        )
+        metrics = ssd_io_bench.run_benchmark(
+            cmd_argv=[sys.executable, "-c", churn_code],
+            watch_dir=wdir,
+            poll_interval=0.1,
+        )
+        assert metrics["exit_code"] == 0
+        assert metrics["hot_churn_files"], f"Expected hot churn detection: {metrics}"
+        if platform.system() in ("Windows", "Linux"):
+            assert (metrics["write_bytes"] or 0) >= 64 * 1024, metrics
+            assert metrics["in_place_churn_detected"] is True, metrics
+
+        # 3. CLI exit code 1 when budget violated on live process
+        res = subprocess.run(
+            [
+                sys.executable,
+                str(SCRIPTS_DIR / "ssd_io_bench.py"),
+                "--watch-dir",
+                str(wdir),
+                "--max-write-mb",
+                "0.01",
+                "--json",
+                "--",
+                sys.executable,
+                "-c",
+                churn_code,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        parsed = json.loads(res.stdout)
+        if platform.system() in ("Windows", "Linux"):
+            assert res.returncode == 1, parsed
+            assert parsed["verdict"] == "FAIL", parsed
+    print("[PASS] ssd_io_bench.py live profiler, churn detection & CI gate tests")
+
+
+def test_system_scan_offenders_deltas_and_churn() -> None:
+    # 1. Semver Antigravity patch classifier
+    assert ssd_system_scan.is_antigravity_version_unpatched("2.36.0") is True
+    assert ssd_system_scan.is_antigravity_version_unpatched("2.40.0") is True
+    assert ssd_system_scan.is_antigravity_version_unpatched("2.40.1") is False
+    assert ssd_system_scan.is_antigravity_version_unpatched("2.41.0") is True
+    assert ssd_system_scan.is_antigravity_version_unpatched("2.41.1") is False
+    assert ssd_system_scan.is_antigravity_version_unpatched("2.43.1") is False
+    assert ssd_system_scan.is_antigravity_version_unpatched("1.5.30") is True
+    assert ssd_system_scan.is_antigravity_version_unpatched("1.5.31") is False
+    assert ssd_system_scan.is_antigravity_version_unpatched("unknown") is None
+
+    # 2. Known-offender checks (mocked Intel CIP + unpatched Antigravity + SearchIndexer)
+    fake_procs = {
+        101: {"pid": 101, "name": "esrv_svc.exe", "write_bytes": 10**9, "write_ops": 250000},
+        202: {"pid": 202, "name": "SearchIndexer.exe", "write_bytes": 100 * 1024**3, "write_ops": 40_000_000},
+    }
+    fake_ls = [{"pid": 303, "name": "language_server.exe", "version": "2.40.0"}]
+    with mock.patch("platform.system", return_value="Windows"), mock.patch(
+        "subprocess.run",
+        return_value=subprocess.CompletedProcess([], 0, stdout="", stderr=""),
+    ):
+        alerts = ssd_system_scan.check_known_offenders(fake_procs, ls_procs=fake_ls)
+    alert_ids = {a["id"] for a in alerts}
+    assert "INTEL_CIP_ESRV" in alert_ids, alerts
+    assert "ANTIGRAVITY_UNPATCHED_LOGPROGRESS" in alert_ids, alerts
+    assert "WIN_SEARCH_INDEXER_CHURN" in alert_ids, alerts
+
+    # 3. Process delta & small-block thrash vs Windows IPC classification
+    s0 = {
+        1: {"pid": 1, "name": "esrv_svc.exe", "write_bytes": 1_000_000, "write_ops": 1000},
+        2: {"pid": 2, "name": "Antigravity.exe", "write_bytes": 1_000_000, "write_ops": 1000},
+    }
+    s1 = {
+        1: {"pid": 1, "name": "esrv_svc.exe", "write_bytes": 1_000_000 + 2_000_000, "write_ops": 1000 + 500},
+        2: {"pid": 2, "name": "Antigravity.exe", "write_bytes": 1_000_000 + 20_000_000, "write_ops": 1000 + 5000},
+    }
+    rows = ssd_system_scan.compute_process_deltas(s0, s1, elapsed_sec=5.0, system_name="Windows")
+    by_name = {r["name"]: r for r in rows}
+    assert by_name["esrv_svc.exe"]["small_block_thrash"] is True, by_name
+    assert by_name["esrv_svc.exe"]["ipc_included_note"] is False, by_name
+    assert by_name["Antigravity.exe"]["ipc_included_note"] is True, by_name
+    assert by_name["Antigravity.exe"]["small_block_thrash"] is False, by_name
+
+    # 4. New scripts exempted in PreToolUse command position
+    for script_name in ("ssd_code_audit.py", "ssd_io_bench.py", "ssd_system_scan.py"):
+        out = hook.handle_pre_tool_use(
+            {
+                "hookEventName": "PreToolUse",
+                "toolCall": {
+                    "name": "run_command",
+                    "args": {
+                        "CommandLine": f"python {SCRIPTS_DIR / script_name} --help",
+                        "WaitMsBeforeAsync": 500,
+                    },
+                },
+            }
+        )
+        assert out["decision"] == "allow", f"{script_name} should be exempted: {out}"
+
+    print("[PASS] ssd_system_scan.py offenders, deltas, IPC filter & hook exemption tests")
+
+
 def main() -> int:
     test_plugin_manifest_and_structure()
     test_pre_tool_use()
@@ -887,6 +1157,9 @@ def main() -> int:
     test_audit_ctypes_watch_linux_and_validation()
     test_safe_run_edge_cases()
     test_patch_check_duration_and_probe_isolation()
+    test_code_audit_python_and_multilang()
+    test_io_bench_profiler_and_gates()
+    test_system_scan_offenders_deltas_and_churn()
     print("\nALL TESTS PASSED!")
     return 0
 

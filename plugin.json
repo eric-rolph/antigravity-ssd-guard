@@ -2,8 +2,8 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "antigravity-ssd-guard",
   "displayName": "Antigravity SSD Guard",
-  "version": "1.1.0",
-  "description": "Patch verifier, disk-write auditor, safe log cleaner, and legacy guardrails for Google Antigravity's LogProgress SSD write-amplification bug (fixed upstream in App v2.40.1/v2.41.1+ and CLI v1.5.31+).",
+  "version": "2.0.0",
+  "description": "Evergreen SSD write-amplification guard for code and hosts: static code linter (SQLite/full-file rewrites), runtime I/O profiler, system-wide thrasher scanner (Intel CIP esrv_svc & more), and Antigravity LogProgress tools.",
   "logo": "assets/logo.svg",
   "author": {
     "name": "Eric Rolph",
@@ -18,15 +18,19 @@
     "ssd",
     "nvme",
     "write-amplification",
+    "sqlite",
+    "wal",
+    "intel-cip",
+    "esrv-svc",
     "logprogress",
+    "code-audit",
+    "io-benchmark",
     "disk-writes",
-    "task-log",
-    "tbw",
-    "workaround"
+    "tbw"
   ],
   "suggestedPrompts": [
-    "Audit my Antigravity task logs and measure live SSD write amplification",
-    "Run a patch verification check to see if Antigravity fixed the LogProgress SSD bug",
-    "Dry-run cleanup of stale oversized Antigravity task logs older than 24 hours"
+    "Audit this repository for SSD write-amplification bugs (unbatched SQLite commits, full-file rewrites in loops)",
+    "Scan my system for background SSD thrashers like Intel CIP (esrv_svc) and measure live write rates",
+    "Benchmark a local script or daemon with ssd_io_bench.py and check projected GB/day SSD wear"
   ]
 }

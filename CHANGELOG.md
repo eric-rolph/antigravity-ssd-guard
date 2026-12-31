@@ -2,6 +2,30 @@
 
 All notable changes to **Antigravity SSD Guard** are documented in this file.
 
+## [2.0.0] - 2026-12-30
+
+### Added — Evergreen SSD Write-Amplification Protection (Code, CI & Host)
+Evolved from a single-bug Antigravity workaround into a three-pillar SSD write-amplification protection suite preventing both full-file rewrite loops (Antigravity `LogProgress` pattern) and high-frequency unbatched SQLite/DB page thrashing (Intel Computing Improvement Program `esrv_svc.exe` pattern, TechSpot #115168):
+
+- **Pillar 1 — Coding-Time Prevention (`ssd_code_audit.py` & upgraded `rules/AGENTS.md`)**:
+  - Added zero-dependency static code analyzer (`skills/ssd-guard/scripts/ssd_code_audit.py`) using Python `ast` (with loop-variable path-variance checks to avoid false positives) plus structural scanners for **JavaScript/TypeScript, Go, and Rust**.
+  - Detects five rules: `SSD001` (full-file overwrite in loop/timer), `SSD002` (unbatched SQLite `commit()` / per-row writes in loops), `SSD003` (persistent SQLite missing `PRAGMA journal_mode=WAL`, or `VACUUM` in loop), `SSD004` (`fsync`/`sync_all` in loop), and `SSD005` (unrotated daemon `logging.FileHandler`).
+  - Supports `--diff`, `--staged`, `--fail-on high|medium`, `--json`, and inline `# ssd-guard-ignore` / `// ssd-guard-ignore` directives.
+  - Upgraded always-on `rules/AGENTS.md` with concrete SSD-safe persistence guardrails for all apps, daemons, and SQLite stores authored in Antigravity.
+- **Pillar 2 — Runtime Write-Amplification Profiler & CI Gate (`ssd_io_bench.py`)**:
+  - Profiles any local app, daemon, or integration test for `--duration N` seconds (or until exit), measuring lifetime write bytes, write-op count, average KB/op, small-block thrashing (`<= 8 KB/op` at `>= 10 ops/s`), `--watch-dir` amplification ratio, hot-file `mtime` churn, and projected GB/day.
+  - Holds explicit Win32 `PROCESS_QUERY_LIMITED_INFORMATION` handles across child exit on Windows, samples `/proc/<pid>/io` across descendant trees on Linux, and uses `os.wait4` `ru_oublock` on macOS/POSIX.
+  - Supports automated CI regression gates (`--max-gb-per-day`, `--max-write-mb`, `--max-amp`, `--fail-on-small-block-thrash`).
+- **Pillar 3 — System-Wide Host Thrasher Scanner (`ssd_system_scan.py`)**:
+  - Read-only cross-platform scanner detecting known third-party SSD thrashers without elevation: **Intel Computing Improvement Program (`esrv_svc.exe` / `ESRV_SVC_QUEENCREEK`)**, unpatched Antigravity `language_server` versions, and heavy Windows `SearchIndexer.exe` small-block churn.
+  - Samples live per-process write rates and small-block ops/sec, separates Windows Chromium/Electron IPC-heavy binaries (`[IPC-included]`), reports true physical disk write rate on Windows (`\LogicalDisk(_Total)\Disk Write Bytes/sec`), and supports `--watch-dir` hot-file in-place churn detection.
+
+### Changed
+- **`scripts/ssd_guard_hook.py`**: Added `ssd_code_audit.py`, `ssd_io_bench.py`, and `ssd_system_scan.py` to `GUARD_SCRIPT_NAMES` command-position exemptions.
+- **`skills/ssd-guard/scripts/ssd_audit.py`**: Exposed shared `get_process_io_counters_fast()` returning full read/write bytes and operation counts for reuse across tools.
+- **`.github/workflows/ci.yml`**: Added CLI smoke tests for all 6 scripts and dogfooded `ssd_code_audit.py --fail-on high .` in cross-platform CI.
+- **Documentation & Manifest (`plugin.json`, `README.md`, `SKILL.md`, `REFERENCE.md`, `assets/social-preview.png`)**: Updated for v2.0.0 with expanded keywords, Intel CIP vs Antigravity comparison, and end-to-end workflows.
+
 ## [1.1.0] - 2026-12-19
 
 ### Upstream Status
@@ -20,13 +44,4 @@ All notable changes to **Antigravity SSD Guard** are documented in this file.
 ## [1.0.0] - 2026-12-13
 
 ### Added
-- **Always-On Global Rules (`rules/AGENTS.md`)**: Enforces `O(1)` background task stdout via file redirection, byte + column caps on recursive searches, and bounded background task lifetimes across all workspaces.
-- **Cross-Platform Runtime Hooks (`hooks.json`, `scripts/ssd_guard_hook.py`)**:
-  - `PreToolUse` guard on `run_command` blocking unredirected daemons (`IsDaemon: true`), unredirected intentional background tasks (`WaitMsBeforeAsync <= 1000`), and unbounded recursive text searches (`rg`, `grep -r`, `git grep`, `findstr /s`, recursive `Select-String`).
-  - `PreInvocation` sub-millisecond, zero-disk-write active task-log bloat watchdog with severity-bucketed debouncing.
-  - `SessionStart` fast cross-conversation active task-log scanner.
-- **Skill & Zero-Dependency CLI Scripts (`skills/ssd-guard/`)**:
-  - `ssd_audit.py`: Fast cross-platform auditor across `~/.gemini/antigravity*/brain`, `--watch` live write-amplification meter, `language_server` version/I/O telemetry, and dry-run-by-default `--clean-stale` cleanup.
-  - `ssd_safe_run.py`: `O(1)`-stdout sequential log wrapper (`--log`) and fixed-chunk byte + line-width capped stream runner (`--cap-bytes`, `--max-line-chars`).
-  - `ssd_patch_check.py`: Passive (`--passive`) and controlled ~12 MB micro-probe (`--trickle` + `--measure`) verifier to detect when Google patches `LogProgress` to `O_APPEND`.
-- **Cross-Platform CI**: GitHub Actions test matrix covering Ubuntu, macOS, and Windows.
+- Initial release with always-on rules, cross-platform lifecycle hooks, `ssd_audit.py`, `ssd_safe_run.py`, and `ssd_patch_check.py`.

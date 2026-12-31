@@ -28,8 +28,14 @@ jobs:
       - name: Run full ssd-guard test suite
         run: python tests/test_ssd_guard.py
 
+      - name: Dogfood static SSD code audit on this repo
+        run: python skills/ssd-guard/scripts/ssd_code_audit.py --fail-on high .
+
       - name: Smoke-test CLI help flags
         run: |
+          python skills/ssd-guard/scripts/ssd_code_audit.py --help
+          python skills/ssd-guard/scripts/ssd_io_bench.py --help
+          python skills/ssd-guard/scripts/ssd_system_scan.py --help
           python skills/ssd-guard/scripts/ssd_audit.py --help
           python skills/ssd-guard/scripts/ssd_safe_run.py --help
           python skills/ssd-guard/scripts/ssd_patch_check.py --help
